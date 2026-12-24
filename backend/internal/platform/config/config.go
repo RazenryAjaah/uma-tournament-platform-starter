@@ -48,6 +48,9 @@ type Config struct {
 	RedisAddr          string
 	RedisPassword      string
 	CORSAllowedOrigins []string
+	CookieSameSite     string // "lax" (default) | "none" | "strict"
+	CookieDomain       string // optional, e.g. ".example.com"; empty = host-only
+	TrustProxyHeaders  bool   // true behind trusted reverse proxy (Dokploy / Traefik)
 	Midtrans           MidtransConfig
 	Discord            DiscordConfig
 	ReadHeaderTimeout  time.Duration
@@ -83,7 +86,7 @@ func Load(lookup func(string) string) (Config, error) {
 	var origins []string
 	if rawOrigins != "" {
 		for _, part := range strings.Split(rawOrigins, ",") {
-			origin := strings.TrimSpace(part)
+			origin := strings.TrimRight(strings.TrimSpace(part), "/")
 			if origin != "" {
 				origins = append(origins, origin)
 			}
@@ -91,6 +94,14 @@ func Load(lookup func(string) string) (Config, error) {
 	} else if appEnv == "development" || appEnv == "test" {
 		origins = []string{"http://localhost:3000"}
 	}
+
+	cookieSameSite := strings.ToLower(strings.TrimSpace(lookup("COOKIE_SAMESITE")))
+	if cookieSameSite == "" {
+		cookieSameSite = "lax"
+	}
+	cookieDomain := strings.TrimSpace(lookup("COOKIE_DOMAIN"))
+	trustProxyRaw := strings.ToLower(strings.TrimSpace(lookup("TRUST_PROXY_HEADERS")))
+	trustProxyHeaders := trustProxyRaw == "true" || trustProxyRaw == "1"
 
 	mtEnv := strings.ToLower(strings.TrimSpace(lookup("MIDTRANS_ENV")))
 	if mtEnv == "" {
@@ -138,6 +149,9 @@ func Load(lookup func(string) string) (Config, error) {
 		RedisAddr:          strings.TrimSpace(lookup("REDIS_ADDR")),
 		RedisPassword:      lookup("REDIS_PASSWORD"),
 		CORSAllowedOrigins: origins,
+		CookieSameSite:     cookieSameSite,
+		CookieDomain:       cookieDomain,
+		TrustProxyHeaders:  trustProxyHeaders,
 		Midtrans: MidtransConfig{
 			Enabled:                    mtEnabled,
 			Env:                        mtEnv,
@@ -217,6 +231,16 @@ func (c Config) Validate() error {
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			errs = append(errs, fmt.Errorf("CORS_ALLOWED_ORIGINS contains invalid origin %q", origin))
 		}
+	}
+
+	switch c.CookieSameSite {
+	case "", "lax", "strict":
+	case "none":
+		if c.AppEnv != "production" && c.AppEnv != "staging" {
+			errs = append(errs, errors.New("COOKIE_SAMESITE=none requires APP_ENV=staging or APP_ENV=production (Secure cookies over HTTPS)"))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("COOKIE_SAMESITE must be one of lax, none, strict (got %q)", c.CookieSameSite))
 	}
 
 	if c.Midtrans.Env != "" && c.Midtrans.Env != "sandbox" && c.Midtrans.Env != "production" {

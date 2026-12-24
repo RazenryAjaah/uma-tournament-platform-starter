@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -60,6 +61,55 @@ func generateRequestID() string {
 		return "req-fallback"
 	}
 	return hex.EncodeToString(b[:])
+}
+
+// RealIP replaces r.RemoteAddr with the verified client IP from reverse proxy headers
+// (X-Forwarded-For / X-Real-IP) when trustProxy is true (e.g. behind Dokploy Traefik).
+func RealIP(trustProxy bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		if !trustProxy {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ip := extractForwardedIP(r); ip != "" {
+				clone := r.Clone(r.Context())
+				clone.RemoteAddr = net.JoinHostPort(ip, "0")
+				next.ServeHTTP(w, clone)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func extractForwardedIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		first := strings.TrimSpace(strings.Split(xff, ",")[0])
+		if ip := parseValidIP(first); ip != "" {
+			return ip
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		if ip := parseValidIP(xri); ip != "" {
+			return ip
+		}
+	}
+	return ""
+}
+
+func parseValidIP(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		raw = host
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return ""
+	}
+	return addr.Unmap().String()
 }
 
 // SecurityHeaders attaches baseline security response headers to API responses.

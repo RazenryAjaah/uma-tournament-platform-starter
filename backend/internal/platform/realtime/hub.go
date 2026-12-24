@@ -123,6 +123,8 @@ func (h *Hub) ServePublicWS(w http.ResponseWriter, r *http.Request, roomKey stri
 		return
 	}
 	defer func() { _ = conn.Close() }()
+	// Clear deadlines inherited from http.Server ReadTimeout/WriteTimeout so long-lived WebSocket streams stay open.
+	_ = conn.SetDeadline(time.Time{})
 
 	accept := computeAcceptKey(key)
 	response := "HTTP/1.1 101 Switching Protocols\r\n" +

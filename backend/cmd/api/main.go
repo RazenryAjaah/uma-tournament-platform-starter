@@ -57,10 +57,13 @@ func run() error {
 
 	// Explicit manual constructor injection for domain modules.
 	secureCookie := cfg.AppEnv == "production" || cfg.AppEnv == "staging"
+	cookieSameSite := identity.ParseSameSite(cfg.CookieSameSite)
 	identityRepo := identity.NewRepository(dbPool)
 	identitySvc := identity.NewService(identityRepo)
 	identityHandler := identity.NewHandler(identitySvc, log, secureCookie)
+	identityHandler.SetCookieOptions(cookieSameSite, cfg.CookieDomain)
 	discordOAuthHandler := identity.NewDiscordOAuthHandler(identitySvc, cfg.Discord, secureCookie)
+	discordOAuthHandler.SetCookieOptions(cookieSameSite, cfg.CookieDomain)
 
 	botSvc := discordbot.NewService(dbPool, cfg.Discord, log)
 	botSvc.Start(ctx)

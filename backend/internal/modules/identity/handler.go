@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/razenry/uma-tournament-platform/internal/platform/httpserver"
@@ -13,17 +14,40 @@ import (
 
 // Handler exposes HTTP endpoints for authentication and session inspection.
 type Handler struct {
-	service      *Service
-	logger       *slog.Logger
-	secureCookie bool
+	service        *Service
+	logger         *slog.Logger
+	secureCookie   bool
+	cookieSameSite http.SameSite
+	cookieDomain   string
 }
 
 // NewHandler creates an identity HTTP Handler.
 func NewHandler(service *Service, logger *slog.Logger, secureCookie bool) *Handler {
 	return &Handler{
-		service:      service,
-		logger:       logger,
-		secureCookie: secureCookie,
+		service:        service,
+		logger:         logger,
+		secureCookie:   secureCookie,
+		cookieSameSite: http.SameSiteLaxMode,
+	}
+}
+
+// SetCookieOptions customizes SameSite and Domain attributes for session cookies (e.g. cross-site Dokploy domains).
+func (h *Handler) SetCookieOptions(sameSite http.SameSite, domain string) {
+	if sameSite != 0 {
+		h.cookieSameSite = sameSite
+	}
+	h.cookieDomain = strings.TrimSpace(domain)
+}
+
+// ParseSameSite converts a config string ("lax", "none", "strict") into http.SameSite.
+func ParseSameSite(raw string) http.SameSite {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "none":
+		return http.SameSiteNoneMode
+	case "strict":
+		return http.SameSiteStrictMode
+	default:
+		return http.SameSiteLaxMode
 	}
 }
 
@@ -200,27 +224,37 @@ func (h *Handler) writeAuthError(w http.ResponseWriter, r *http.Request, err err
 }
 
 func (h *Handler) setSessionCookie(w http.ResponseWriter, token string, expiresAt time.Time) {
+	sameSite := h.cookieSameSite
+	if sameSite == 0 {
+		sameSite = http.SameSiteLaxMode
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    token,
 		Path:     "/",
+		Domain:   h.cookieDomain,
 		Expires:  expiresAt,
 		MaxAge:   int(time.Until(expiresAt).Seconds()),
 		HttpOnly: true,
-		Secure:   h.secureCookie,
-		SameSite: http.SameSiteLaxMode,
+		Secure:   h.secureCookie || sameSite == http.SameSiteNoneMode,
+		SameSite: sameSite,
 	})
 }
 
 func (h *Handler) clearSessionCookie(w http.ResponseWriter) {
+	sameSite := h.cookieSameSite
+	if sameSite == 0 {
+		sameSite = http.SameSiteLaxMode
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    "",
 		Path:     "/",
+		Domain:   h.cookieDomain,
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   h.secureCookie,
-		SameSite: http.SameSiteLaxMode,
+		Secure:   h.secureCookie || sameSite == http.SameSiteNoneMode,
+		SameSite: sameSite,
 	})
 }
 

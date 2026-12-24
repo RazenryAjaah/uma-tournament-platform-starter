@@ -87,3 +87,34 @@ func TestLoadRejectsWildcardCORSOrigin(t *testing.T) {
 		t.Fatalf("expected wildcard CORS rejection, got %v", err)
 	}
 }
+
+func TestLoadTrimsCORSTrailingSlashAndParsesProxyAndCookieOptions(t *testing.T) {
+	cfg, err := Load(mapLookup(map[string]string{
+		"APP_ENV":              "production",
+		"DATABASE_URL":         "postgres://uma_app:secret@postgres:5432/uma_tournament",
+		"CORS_ALLOWED_ORIGINS": "https://owi.example.com/ , https://admin.owi.example.com/",
+		"COOKIE_SAMESITE":      "none",
+		"COOKIE_DOMAIN":        ".example.com",
+		"TRUST_PROXY_HEADERS":  "true",
+	}))
+	if err != nil {
+		t.Fatalf("expected valid config, got %v", err)
+	}
+	if len(cfg.CORSAllowedOrigins) != 2 || cfg.CORSAllowedOrigins[0] != "https://owi.example.com" || cfg.CORSAllowedOrigins[1] != "https://admin.owi.example.com" {
+		t.Fatalf("expected trimmed origins, got %#v", cfg.CORSAllowedOrigins)
+	}
+	if cfg.CookieSameSite != "none" || cfg.CookieDomain != ".example.com" || !cfg.TrustProxyHeaders {
+		t.Fatalf("unexpected cookie/proxy options: %+v", cfg)
+	}
+}
+
+func TestLoadRejectsSameSiteNoneInDevelopment(t *testing.T) {
+	_, err := Load(mapLookup(map[string]string{
+		"APP_ENV":         "development",
+		"DATABASE_URL":    "postgres://uma_app:secret@postgres:5432/uma_tournament",
+		"COOKIE_SAMESITE": "none",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "COOKIE_SAMESITE=none") {
+		t.Fatalf("expected COOKIE_SAMESITE=none error in development, got %v", err)
+	}
+}

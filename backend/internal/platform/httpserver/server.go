@@ -122,6 +122,7 @@ func NewHandler(cfg config.Config, deps Dependencies) http.Handler {
 	handler = SecurityHeaders(handler)
 	handler = Recover(log)(handler)
 	handler = AccessLog(log)(handler)
+	handler = RealIP(cfg.TrustProxyHeaders)(handler)
 	handler = RequestID(handler)
 	return handler
 }

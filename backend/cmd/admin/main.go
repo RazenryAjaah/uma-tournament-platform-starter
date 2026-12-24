@@ -15,31 +15,36 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: admin promote --email <user@example.com>")
+		fmt.Fprintln(os.Stderr, "usage: admin promote --email <user@example.com> [--reason \"...\"]")
 		os.Exit(1)
 	}
 
 	subcmd := os.Args[1]
 	switch subcmd {
-	case "promote":
-		fs := flag.NewFlagSet("promote", flag.ExitOnError)
+	case "promote", "grant-platform-admin":
+		fs := flag.NewFlagSet(subcmd, flag.ExitOnError)
 		email := fs.String("email", "", "email or username of user to promote to platform_admin")
+		reason := fs.String("reason", "promoted via admin CLI", "audit reason for platform_admin grant")
 		_ = fs.Parse(os.Args[2:])
 		if strings.TrimSpace(*email) == "" {
 			fmt.Fprintln(os.Stderr, "error: --email is required")
 			os.Exit(1)
 		}
-		if err := promotePlatformAdmin(strings.TrimSpace(*email)); err != nil {
+		cleanReason := strings.TrimSpace(*reason)
+		if cleanReason == "" {
+			cleanReason = "promoted via admin CLI"
+		}
+		if err := promotePlatformAdmin(strings.TrimSpace(*email), cleanReason); err != nil {
 			fmt.Fprintf(os.Stderr, "promote failed: %v\n", err)
 			os.Exit(1)
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (supported: promote)\n", subcmd)
+		fmt.Fprintf(os.Stderr, "unknown command %q (supported: promote, grant-platform-admin)\n", subcmd)
 		os.Exit(1)
 	}
 }
 
-func promotePlatformAdmin(identifier string) error {
+func promotePlatformAdmin(identifier, reason string) error {
 	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
 	if dbURL == "" {
 		return fmt.Errorf("DATABASE_URL environment variable is required")
@@ -85,9 +90,9 @@ func promotePlatformAdmin(identifier string) error {
 	if err := tx.QueryRow(
 		ctx,
 		`INSERT INTO role_assignments (user_id, role_code, scope_type, granted_by, reason)
-		 VALUES ($1, 'platform_admin', 'platform', $1, 'promoted via admin CLI')
+		 VALUES ($1, 'platform_admin', 'platform', $1, $2)
 		 RETURNING id::text`,
-		userID,
+		userID, reason,
 	).Scan(&raID); err != nil {
 		return err
 	}
@@ -98,7 +103,7 @@ func promotePlatformAdmin(identifier string) error {
 		Action:       "platform.admin_promoted",
 		ResourceType: "role_assignment",
 		ResourceID:   raID,
-		Reason:       "promoted via admin CLI",
+		Reason:       reason,
 		AfterState:   map[string]any{"user_id": userID, "email": email, "role_code": "platform_admin"},
 	}); err != nil {
 		return err

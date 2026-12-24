@@ -44,10 +44,12 @@ type discordUserProfile struct {
 
 // DiscordOAuthHandler mounts Discord OAuth2 sign-in & account-linking routes using golang.org/x/oauth2.
 type DiscordOAuthHandler struct {
-	service      *Service
-	cfg          config.DiscordConfig
-	oauthCfg     *oauth2.Config
-	secureCookie bool
+	service        *Service
+	cfg            config.DiscordConfig
+	oauthCfg       *oauth2.Config
+	secureCookie   bool
+	cookieSameSite http.SameSite
+	cookieDomain   string
 }
 
 // NewDiscordOAuthHandler builds a DiscordOAuthHandler. Safe to construct even when OAuth is disabled.
@@ -63,11 +65,20 @@ func NewDiscordOAuthHandler(service *Service, cfg config.DiscordConfig, secureCo
 		}
 	}
 	return &DiscordOAuthHandler{
-		service:      service,
-		cfg:          cfg,
-		oauthCfg:     oc,
-		secureCookie: secureCookie,
+		service:        service,
+		cfg:            cfg,
+		oauthCfg:       oc,
+		secureCookie:   secureCookie,
+		cookieSameSite: http.SameSiteLaxMode,
 	}
+}
+
+// SetCookieOptions customizes SameSite and Domain attributes for session cookies issued after Discord OAuth login.
+func (h *DiscordOAuthHandler) SetCookieOptions(sameSite http.SameSite, domain string) {
+	if sameSite != 0 {
+		h.cookieSameSite = sameSite
+	}
+	h.cookieDomain = strings.TrimSpace(domain)
 }
 
 func (h *DiscordOAuthHandler) RegisterRoutes(mux *http.ServeMux) {
@@ -209,15 +220,20 @@ func (h *DiscordOAuthHandler) handleCallback(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	sameSite := h.cookieSameSite
+	if sameSite == 0 {
+		sameSite = http.SameSiteLaxMode
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    authRes.SessionToken,
 		Path:     "/",
+		Domain:   h.cookieDomain,
 		Expires:  authRes.ExpiresAt,
 		MaxAge:   int(time.Until(authRes.ExpiresAt).Seconds()),
 		HttpOnly: true,
-		Secure:   h.secureCookie,
-		SameSite: http.SameSiteLaxMode,
+		Secure:   h.secureCookie || sameSite == http.SameSiteNoneMode,
+		SameSite: sameSite,
 	})
 	http.Redirect(w, r, frontendBase+"/app?discord=connected", http.StatusFound)
 }

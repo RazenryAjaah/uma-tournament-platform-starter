@@ -193,3 +193,33 @@ func TestRecoverMiddlewareReturnsSafeJSONEnvelope(t *testing.T) {
 		t.Fatalf("unexpected error envelope: %#v", env)
 	}
 }
+
+func TestRealIPMiddleware(t *testing.T) {
+	captureAddr := func(trust bool, xff, xri string) string {
+		var got string
+		h := RealIP(trust)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got = r.RemoteAddr
+			w.WriteHeader(http.StatusOK)
+		}))
+		req := httptest.NewRequest(http.MethodGet, "/health", nil)
+		req.RemoteAddr = "172.18.0.2:41234"
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		if xri != "" {
+			req.Header.Set("X-Real-IP", xri)
+		}
+		h.ServeHTTP(httptest.NewRecorder(), req)
+		return got
+	}
+
+	if got := captureAddr(false, "203.0.113.10", ""); got != "172.18.0.2:41234" {
+		t.Fatalf("expected untrusted proxy to ignore XFF, got %q", got)
+	}
+	if got := captureAddr(true, "203.0.113.10, 10.0.0.1", "198.51.100.5"); got != "203.0.113.10:0" {
+		t.Fatalf("expected first XFF IP, got %q", got)
+	}
+	if got := captureAddr(true, "not-an-ip", "198.51.100.5"); got != "198.51.100.5:0" {
+		t.Fatalf("expected fallback to X-Real-IP, got %q", got)
+	}
+}

@@ -114,6 +114,16 @@ npm run typecheck
 npm run build
 ```
 
+## Production & Dokploy Deployment
+
+For production deployment on **Dokploy** (with Traefik HTTPS + `dokploy-network` isolation) or a generic Docker Compose VPS:
+
+- **Dokploy Compose file:** [`compose.dokploy.yml`](compose.dokploy.yml)
+- **Generic Production Compose file:** [`compose.prod.yml`](compose.prod.yml)
+- **Dokploy Environment template:** [`.env.dokploy.example`](.env.dokploy.example)
+- **Full Step-by-Step Deployment, Backup & Rollback Guide:** [`docs/deployment/PRODUCTION_DEPLOY.md`](docs/deployment/PRODUCTION_DEPLOY.md)
+- **Linux Smoke Check & Postgres Backup Scripts:** `scripts/smoke-check.sh`, `scripts/backup-postgres.sh`
+
 ## Documentation & Agent Guidelines
 
 - [AGENTS.md](AGENTS.md) — mandatory product and engineering rules

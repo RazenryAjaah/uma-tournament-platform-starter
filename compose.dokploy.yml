@@ -1,0 +1,176 @@
+# Dokploy Production Docker Compose Stack for OWI — Uma Tournament Platform
+#
+# How to use in Dokploy:
+# 1. Create Service -> Compose -> Provider: Git -> Compose Path: compose.dokploy.yml
+# 2. Paste variables from .env.dokploy.example into Dokploy -> Environment tab.
+# 3. Configure Domains in Dokploy -> Domains tab:
+#      - Service: frontend | Container Port: 3000 | Domain: owi.yourdomain.com (HTTPS)
+#      - Service: backend  | Container Port: 8080 | Domain: api.owi.yourdomain.com (HTTPS)
+# 4. Deploy! Migrations run automatically before the Go API starts.
+#
+# Security & Dokploy compatibility notes:
+# - No hardcoded top-level `name:` or `container_name:` (required by Dokploy).
+# - PostgreSQL and Redis stay strictly on the private `internal` network with zero public ports.
+# - Only `frontend` and `backend` attach to `dokploy-network`, pinned via `traefik.docker.network`.
+
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-uma_tournament}
+      POSTGRES_USER: ${POSTGRES_USER:-uma_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set strong URL-safe POSTGRES_PASSWORD in Dokploy Environment}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?Set strong REDIS_PASSWORD in Dokploy Environment}
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - "${REDIS_PASSWORD:?Set strong REDIS_PASSWORD in Dokploy Environment}"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal
+
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    entrypoint: ["/app/migrate"]
+    command: ["up"]
+    restart: "no"
+    logging: *default-logging
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-uma_app}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-uma_tournament}?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      HTTP_ADDR: :8080
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
+      COOKIE_SAMESITE: ${COOKIE_SAMESITE:-lax}
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?Set exact HTTPS frontend origin(s), e.g. https://owi.example.com}
+      DATABASE_URL: postgres://${POSTGRES_USER:-uma_app}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-uma_tournament}?sslmode=disable
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+      MIDTRANS_ENABLED: ${MIDTRANS_ENABLED:-false}
+      MIDTRANS_ENV: ${MIDTRANS_ENV:-production}
+      MIDTRANS_SERVER_KEY: ${MIDTRANS_SERVER_KEY:-}
+      MIDTRANS_CLIENT_KEY: ${MIDTRANS_CLIENT_KEY:-}
+      MIDTRANS_SIGNATURE_SECRET_KEY: ${MIDTRANS_SIGNATURE_SECRET_KEY:-}
+      MIDTRANS_SIGNATURE_SECRET_KEY_PREVIOUS: ${MIDTRANS_SIGNATURE_SECRET_KEY_PREVIOUS:-}
+      MIDTRANS_FINISH_URL: ${MIDTRANS_FINISH_URL:-}
+      DISCORD_BOT_ENABLED: ${DISCORD_BOT_ENABLED:-false}
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      DISCORD_DEFAULT_CHANNEL_ID: ${DISCORD_DEFAULT_CHANNEL_ID:-}
+      DISCORD_GUILD_ID: ${DISCORD_GUILD_ID:-}
+      DISCORD_PUBLIC_BASE_URL: ${DISCORD_PUBLIC_BASE_URL:?Set HTTPS frontend URL, e.g. https://owi.example.com}
+      DISCORD_SERVER_INVITE_URL: ${DISCORD_SERVER_INVITE_URL:-}
+      DISCORD_SERVER_NAME: ${DISCORD_SERVER_NAME:-OWI Discord}
+      DISCORD_OAUTH_ENABLED: ${DISCORD_OAUTH_ENABLED:-false}
+      DISCORD_OAUTH_CLIENT_ID: ${DISCORD_OAUTH_CLIENT_ID:-}
+      DISCORD_OAUTH_CLIENT_SECRET: ${DISCORD_OAUTH_CLIENT_SECRET:-}
+      DISCORD_OAUTH_REDIRECT_URL: ${DISCORD_OAUTH_REDIRECT_URL:-}
+      DISCORD_OAUTH_FRONTEND_URL: ${DISCORD_OAUTH_FRONTEND_URL:-}
+    expose:
+      - "8080"
+    labels:
+      - "traefik.docker.network=dokploy-network"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ready > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    networks:
+      - internal
+      - dokploy-network
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:?Set HTTPS public API URL, e.g. https://api.owi.example.com}
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      NODE_ENV: production
+      HOSTNAME: 0.0.0.0
+      PORT: 3000
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:?Set HTTPS public API URL, e.g. https://api.owi.example.com}
+      API_INTERNAL_BASE_URL: http://backend:8080
+    expose:
+      - "3000"
+    labels:
+      - "traefik.docker.network=dokploy-network"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      - internal
+      - dokploy-network
+
+networks:
+  internal:
+    driver: bridge
+  dokploy-network:
+    external: true
+
+volumes:
+  postgres_data:
+  redis_data:

@@ -1,105 +1,107 @@
-# OWI — Production Deployment Guide (Docker Compose & Dokploy)
+# OWI — Panduan Deployment Produksi (Dokploy & Docker Compose)
 
-Panduan resmi untuk men-deploy **OWI — Portal Pendaftaran Turnamen Uma Musume** ke VPS/server produksi menggunakan **Dokploy** atau **Docker Compose** di balik TLS Reverse Proxy (Traefik / Caddy / Nginx).
-
----
-
-## 1. Arsitektur Produksi (`compose.prod.yml`)
-
-- **`postgres`** (`postgres:17-alpine`): Sumber data otoritatif; **tidak membuka port ke publik** (hanya jaringan internal Docker).
-- **`redis`** (`redis:7-alpine`): Cache/koordinasi dengan autentikasi password wajib (`REDIS_PASSWORD`); **tidak membuka port ke publik**.
-- **`migrate`** (one-shot): Menjalankan `/app/migrate up` otomatis sebelum container `backend` mulai berjalan.
-- **`backend`** (Go API + Lightweight Disgo Bot): Port internal `8080`, health check di `/health` & `/ready`.
-- **`frontend`** (Next.js App Router): Port internal `3000`, health check di `/api/health`.
+Panduan resmi untuk men-deploy **OWI — Portal Pendaftaran Turnamen Uma Musume** ke VPS produksi menggunakan **Dokploy** (`compose.dokploy.yml`) atau **Docker Compose** generik (`compose.prod.yml`) di balik TLS Reverse Proxy (Traefik / Caddy / Nginx).
 
 ---
 
-## 2. Routing Domain & TLS (Dokploy / Traefik)
+## 1. Pilihan File Compose
 
-Siapkan dua subdomain HTTPS (TLS aktif otomatis via Let's Encrypt di Dokploy):
-
-| Service | Container Port | Contoh Domain |
+| File | Target Deployment | Catatan Jaringan |
 | --- | --- | --- |
-| `frontend` | `3000` | `https://owi.domainanda.com` |
-| `backend` | `8080` | `https://api.owi.domainanda.com` |
+| `compose.dokploy.yml` | **Dokploy (Direkomendasikan)** | Menghubungkan **hanya** `frontend` & `backend` ke `dokploy-network` (`external: true`) dengan label `traefik.docker.network=dokploy-network`. PostgreSQL & Redis terisolasi penuh di jaringan `internal`. |
+| `compose.prod.yml` | VPS Docker Compose umum (Caddy/Nginx/Traefik manual) | Seluruh service berada di jaringan `internal` tanpa ketergantungan pada `dokploy-network`. |
 
-> **Penting:** Pastikan reverse proxy meneruskan header WebSocket (`Upgrade` & `Connection`) untuk `backend` (`/ws/tournaments/*`) serta `X-Forwarded-Proto: https`.
+### Arsitektur Container
+- **`postgres`** (`postgres:17-alpine`): Sumber data otoritatif dengan persistent volume `postgres_data`; **tidak membuka port publik**.
+- **`redis`** (`redis:7-alpine`): Cache/koordinasi dengan autentikasi wajib (`REDIS_PASSWORD`) dan persistent volume `redis_data`; **tidak membuka port publik**.
+- **`migrate`** (one-shot): Menjalankan `/app/migrate up` otomatis sebelum container `backend` berjalan (`service_completed_successfully`).
+- **`backend`** (Go API + Lightweight Disgo Bot): Port internal `8080`, health check di `/health` (`/healthz`) & `/ready` (`/readyz`), berjalan non-root (`appuser`).
+- **`frontend`** (Next.js 15 App Router `standalone`): Port internal `3000`, health check di `/api/health`, berjalan non-root (`appuser`).
 
 ---
 
-## 3. Environment Variables Produksi Wajib
+## 2. Langkah Deploy di Dokploy (Step-by-Step)
 
-Salin dan isi variabel berikut di **Dokploy → Environment** (jangan pernah commit `.env` ke Git!):
+### Langkah 1 — Buat Compose Service di Dokploy
+1. Buka dashboard Dokploy → pilih **Project** → klik **Create Service** → pilih **Compose**.
+2. Di tab **General / Provider**:
+   - Hubungkan repository Git (`GitHub` / `GitLab` / `Custom Git`).
+   - Pilih branch target (misal `main`).
+   - Isi **Compose Path**: `compose.dokploy.yml`
+   - Klik **Save**.
 
-```env
-APP_ENV=production
-LOG_LEVEL=info
+### Langkah 2 — Isi Environment Variables
+1. Buka tab **Environment** di Dokploy.
+2. Salin seluruh isi dari file [`.env.dokploy.example`](../../.env.dokploy.example) lalu ganti placeholder dengan nilai produksi Anda:
+   - `POSTGRES_PASSWORD`: minimal 32 karakter acak **URL-safe alfanumerik** (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`) — hindari simbol seperti `@`, `/`, `:`, `?`, `#`, `%` karena diinterpolasi ke `DATABASE_URL`.
+   - `REDIS_PASSWORD`: minimal 32 karakter acak yang berbeda dari password Postgres.
+   - `CORS_ALLOWED_ORIGINS`: URL HTTPS frontend persis tanpa path, misal `https://owi.domainanda.com`.
+   - `NEXT_PUBLIC_API_BASE_URL`: URL HTTPS backend persis, misal `https://api.owi.domainanda.com`.
+   - `DISCORD_PUBLIC_BASE_URL`: sama dengan URL frontend, misal `https://owi.domainanda.com`.
+   - `TRUST_PROXY_HEADERS=true`: aktifkan agar audit log & session mencatat IP asli pengunjung dari header Traefik.
+   - `COOKIE_SAMESITE`:
+     - Gunakan **`lax`** jika frontend & backend berada di root domain yang sama (misal `owi.domainanda.com` dan `api.owi.domainanda.com`).
+     - Gunakan **`none`** jika Anda testing memakai domain gratis Dokploy **`*.traefik.me`** atau dua domain berbeda (misal `app.domainA.com` + `api.domainB.com`), karena `traefik.me` masuk Public Suffix List sehingga dianggap cross-site oleh browser. Wajib HTTPS (`APP_ENV=production`).
+3. Klik **Save**.
 
-# Database & Redis (gunakan password acak 32+ karakter, URL-safe alfanumerik)
-POSTGRES_DB=uma_tournament
-POSTGRES_USER=uma_app
-POSTGRES_PASSWORD=<RANDOM_32_CHAR_PASSWORD>
-REDIS_PASSWORD=<RANDOM_32_CHAR_REDIS_PASSWORD>
+> **Penting tentang `NEXT_PUBLIC_API_BASE_URL`:** Variabel `NEXT_PUBLIC_*` di-bundle ke JavaScript Next.js pada saat **build Docker**. Jika Anda mengubah `NEXT_PUBLIC_API_BASE_URL` di tab Environment, jalankan **Deploy / Rebuild** agar image `frontend` terbangun ulang dengan URL baru.
 
-# Domain HTTPS (wajib HTTPS di produksi karena cookie sesi Secure=true)
-CORS_ALLOWED_ORIGINS=https://owi.domainanda.com
-NEXT_PUBLIC_API_BASE_URL=https://api.owi.domainanda.com
+### Langkah 3 — Atur Domain & TLS (Tab Domains di Dokploy)
+Tambahkan dua domain HTTPS (Let's Encrypt aktif otomatis di Dokploy):
 
-# Midtrans Payment Gateway (opsional untuk turnamen berbayar otomatis)
-MIDTRANS_ENABLED=true
-MIDTRANS_ENV=production
-MIDTRANS_SERVER_KEY=<MIDTRANS_PROD_SERVER_KEY>
-MIDTRANS_CLIENT_KEY=<MIDTRANS_PROD_CLIENT_KEY>
-MIDTRANS_SIGNATURE_SECRET_KEY=<MIDTRANS_PROD_SIGNATURE_SECRET>
-MIDTRANS_FINISH_URL=https://owi.domainanda.com/app
+| Service Name | Container Port | HTTPS | Contoh Domain |
+| --- | --- | --- | --- |
+| `frontend` | `3000` | On (`letsencrypt`) | `owi.domainanda.com` |
+| `backend` | `8080` | On (`letsencrypt`) | `api.owi.domainanda.com` |
 
-# OWI Discord Bot & Top Bar Server Link
-DISCORD_BOT_ENABLED=true
-DISCORD_BOT_TOKEN=<DISCORD_BOT_TOKEN>
-DISCORD_DEFAULT_CHANNEL_ID=
-DISCORD_GUILD_ID=<OPTIONAL_SERVER_ID>
-DISCORD_PUBLIC_BASE_URL=https://owi.domainanda.com
-DISCORD_SERVER_INVITE_URL=https://discord.gg/<INVITE_CODE_ANDA>
-DISCORD_SERVER_NAME=OWI Discord
+> **WebSocket & Proxy:** Traefik bawaan Dokploy otomatis meneruskan header WebSocket (`Upgrade` & `Connection`) ke `backend` untuk endpoint live `/ws/v1/public/tournaments/{slug}` serta header `X-Forwarded-Proto: https` dan `X-Forwarded-For`.
 
-# Discord OAuth2 (Login & Foto Profil Discord)
-DISCORD_OAUTH_ENABLED=true
-DISCORD_OAUTH_CLIENT_ID=<DISCORD_APP_CLIENT_ID>
-DISCORD_OAUTH_CLIENT_SECRET=<DISCORD_APP_CLIENT_SECRET>
-DISCORD_OAUTH_REDIRECT_URL=https://api.owi.domainanda.com/api/v1/auth/discord/callback
-DISCORD_OAUTH_FRONTEND_URL=https://owi.domainanda.com
+### Langkah 4 — Klik Deploy
+Klik **Deploy** di Dokploy dan pantau tab **Deployments / Logs**:
+1. Image `backend` dan `frontend` akan dibangun.
+2. `postgres` dan `redis` menyala hingga status `healthy`.
+3. Service `migrate` menjalankan seluruh SQL migration (`000001`..`000009`) dan berhenti dengan exit code `0`.
+4. `backend` menyala hingga `/ready` mengembalikan HTTP `200`.
+5. `frontend` menyala hingga `/api/health` mengembalikan HTTP `200`.
+
+---
+
+## 3. Konfigurasi Integrasi Eksternal Sebelum Go-Live
+
+1. **Discord Developer Portal → OAuth2 → Redirects** (jika `DISCORD_OAUTH_ENABLED=true`):
+   - Tambahkan exact URL produksi:
+     `https://api.owi.domainanda.com/api/v1/auth/discord/callback`
+   - Klik **Save Changes**.
+2. **Discord Developer Portal → Bot** (jika `DISCORD_BOT_ENABLED=true`):
+   - Pastikan token bot dimasukkan di `DISCORD_BOT_TOKEN` dan bot sudah di-invite ke server dengan izin `Send Messages`, `Embed Links`, dan `applications.commands`.
+3. **Midtrans Dashboard → Settings → Payment Notification URL** (jika `MIDTRANS_ENABLED=true`):
+   - Atur Payment Notification URL ke:
+     `https://api.owi.domainanda.com/api/v1/webhooks/midtrans`
+   - Pastikan `MIDTRANS_SERVER_KEY`, `MIDTRANS_CLIENT_KEY`, dan `MIDTRANS_SIGNATURE_SECRET_KEY` menggunakan kredensial environment yang sesuai (`production` vs `sandbox`) dan **tidak pernah** dimasukkan ke variabel `NEXT_PUBLIC_*`.
+
+---
+
+## 4. Bootstrap Platform Admin Pertama
+
+1. Buka `https://owi.domainanda.com/auth/login` dan daftarkan akun pemilik platform pertama (atau login lewat Discord OAuth2).
+2. Di Dokploy, buka **Terminal** container `backend` (atau via SSH ke VPS) lalu jalankan **sekali saja**:
+   ```bash
+   /app/admin promote --email admin@domainanda.com --reason "Initial production owner"
+   ```
+   *(Perintah alias `/app/admin grant-platform-admin --email ... --reason "..."` juga didukung.)*
+
+---
+
+## 5. Verifikasi Pasca-Deploy (Smoke Test)
+
+Dari mesin lokal atau VPS Linux:
+```bash
+chmod +x scripts/smoke-check.sh
+./scripts/smoke-check.sh https://api.owi.domainanda.com https://owi.domainanda.com
 ```
 
----
-
-## 4. Konfigurasi Eksternal Sebelum Go-Live
-
-1. **Discord Developer Portal → OAuth2 → Redirects**:
-   - Tambahkan exact URL produksi: `https://api.owi.domainanda.com/api/v1/auth/discord/callback`
-   - Klik **Save Changes**.
-2. **Midtrans Dashboard → Settings → Payment Notification URL**:
-   - Atur Webhook URL ke: `https://api.owi.domainanda.com/api/v1/webhooks/midtrans`
-3. **Bootstrap Platform Admin Pertama**:
-   Setelah container berjalan sehat, jalankan sekali saja untuk akun admin pertama:
-   ```bash
-   docker compose -f compose.prod.yml exec backend /app/admin grant-platform-admin --email admin@domainanda.com --reason "Initial production owner"
-   ```
-
----
-
-## 5. Deploy & Verifikasi
-
+Atau cek manual:
 ```bash
-# Validasi konfigurasi compose produksi
-docker compose -f compose.prod.yml config
-
-# Build & jalankan stack produksi (migrasi berjalan otomatis!)
-docker compose -f compose.prod.yml up -d --build --wait
-
-# Cek status seluruh container
-docker compose -f compose.prod.yml ps
-
-# Verifikasi kesiapan API, DB, Redis, dan Discord Bot
 curl -fsS https://api.owi.domainanda.com/ready
 curl -fsS https://api.owi.domainanda.com/api/v1/public/discord/status
 curl -fsS https://owi.domainanda.com/api/health
@@ -109,17 +111,39 @@ curl -fsS https://owi.domainanda.com/api/health
 
 ## 6. Backup & Restore PostgreSQL
 
-### Backup Harian (Disarankan via Cron / Dokploy Scheduled Backup)
+### Backup Manual / Terjadwal (Disarankan via Dokploy Schedules atau Cron)
+> **Aturan Wajib:** Selalu buat dan verifikasi backup sebelum menerapkan migrasi skema besar.
+
 ```bash
-docker compose -f compose.prod.yml exec -T postgres \
-  pg_dump -U "${POSTGRES_USER:-uma_app}" -d "${POSTGRES_DB:-uma_tournament}" --format=custom \
-  > "backup_owi_$(date +%Y%m%d_%H%M%S).dump"
+# Menggunakan skrip helper (atau jalankan pg_dump langsung ke container postgres)
+chmod +x scripts/backup-postgres.sh
+./scripts/backup-postgres.sh compose.dokploy.yml ./backups
+```
+
+Atau dari dalam terminal Dokploy / SSH VPS:
+```bash
+docker exec -i <POSTGRES_CONTAINER_NAME> \
+  pg_dump -U "${POSTGRES_USER:-uma_app}" -d "${POSTGRES_DB:-uma_tournament}" --format=custom --no-owner --no-privileges \
+  > "backup_owi_$(date -u +%Y%m%d_%H%M%S).dump"
 ```
 
 ### Restore dari Backup
 ```bash
-cat backup_owi_YYYYMMDD_HHMMSS.dump | docker compose -f compose.prod.yml exec -T postgres \
-  pg_restore -U "${POSTGRES_USER:-uma_app}" -d "${POSTGRES_DB:-uma_tournament}" --clean --if-exists
+cat backup_owi_YYYYMMDD_HHMMSS.dump | docker exec -i <POSTGRES_CONTAINER_NAME> \
+  pg_restore -U "${POSTGRES_USER:-uma_app}" -d "${POSTGRES_DB:-uma_tournament}" --clean --if-exists --no-owner --no-privileges
 ```
 
-> **Peringatan:** Jangan pernah menjalankan `docker compose down -v` di server produksi karena akan menghapus volume `postgres_data`.
+> **Peringatan:** Jangan pernah menjalankan `docker compose down -v` di server produksi karena akan menghapus persistent volume `postgres_data` dan `redis_data`.
+
+---
+
+## 7. Prosedur Rollback
+
+Jika deployment baru bermasalah setelah rilis:
+1. **Rollback kode/image (tanpa perubahan skema destruktif):**
+   - Di Dokploy, redeploy commit/tag stabil sebelumnya (atau `git revert` di branch deploy lalu klik **Deploy**).
+   - Verifikasi `/ready` pada `backend` dan `/api/health` pada `frontend`, lalu jalankan `./scripts/smoke-check.sh`.
+2. **Rollback setelah migrasi skema (forward-only migrations):**
+   - Karena migrasi SQL bersifat immutable/forward-only, hentikan `backend` dan `frontend`, restore backup PostgreSQL yang diambil tepat sebelum deploy (lihat Bagian 6), lalu redeploy commit sebelumnya.
+3. **Verifikasi akhir:**
+   - Pastikan status container sehat (`healthy`), login/session berfungsi, dan log `backend` bebas error 5xx.
