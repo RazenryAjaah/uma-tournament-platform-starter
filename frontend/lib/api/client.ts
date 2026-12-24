@@ -27,17 +27,26 @@ export class ApiClientError extends Error {
 /**
  * Resolves the API base URL without exposing internal hostnames to browsers.
  * Server Components use API_INTERNAL_BASE_URL (e.g. http://backend:8080 inside Docker).
- * Client Components use NEXT_PUBLIC_API_BASE_URL.
+ * Client Components use same-origin Next.js proxy (/api/v1/*) when NEXT_PUBLIC_API_BASE_URL
+ * is "same-origin" or empty, or call NEXT_PUBLIC_API_BASE_URL directly when a full URL is set.
  */
 export function resolveApiBaseUrl(): string {
   if (typeof window === "undefined") {
-    return (
+    const raw = (
       process.env.API_INTERNAL_BASE_URL ||
       process.env.NEXT_PUBLIC_API_BASE_URL ||
       "http://localhost:8080"
-    ).replace(/\/+$/, "");
+    ).trim();
+    if (!raw || raw.toLowerCase() === "same-origin") {
+      return "http://backend:8080";
+    }
+    return raw.replace(/\/+$/, "");
   }
-  return (process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8080").replace(/\/+$/, "");
+  const publicBase = (process.env.NEXT_PUBLIC_API_BASE_URL || "").trim();
+  if (!publicBase || publicBase.toLowerCase() === "same-origin") {
+    return "";
+  }
+  return publicBase.replace(/\/+$/, "");
 }
 
 export async function apiFetch<T>(

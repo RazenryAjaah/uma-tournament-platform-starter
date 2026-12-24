@@ -48,6 +48,7 @@ type Config struct {
 	RedisAddr          string
 	RedisPassword      string
 	CORSAllowedOrigins []string
+	CookieSecure       bool   // defaults to true in staging/production; can be overridden via COOKIE_SECURE
 	CookieSameSite     string // "lax" (default) | "none" | "strict"
 	CookieDomain       string // optional, e.g. ".example.com"; empty = host-only
 	TrustProxyHeaders  bool   // true behind trusted reverse proxy (Dokploy / Traefik)
@@ -93,6 +94,15 @@ func Load(lookup func(string) string) (Config, error) {
 		}
 	} else if appEnv == "development" || appEnv == "test" {
 		origins = []string{"http://localhost:3000"}
+	}
+
+	cookieSecure := appEnv == "production" || appEnv == "staging"
+	cookieSecureRaw := strings.ToLower(strings.TrimSpace(lookup("COOKIE_SECURE")))
+	switch cookieSecureRaw {
+	case "true", "1":
+		cookieSecure = true
+	case "false", "0":
+		cookieSecure = false
 	}
 
 	cookieSameSite := strings.ToLower(strings.TrimSpace(lookup("COOKIE_SAMESITE")))
@@ -149,6 +159,7 @@ func Load(lookup func(string) string) (Config, error) {
 		RedisAddr:          strings.TrimSpace(lookup("REDIS_ADDR")),
 		RedisPassword:      lookup("REDIS_PASSWORD"),
 		CORSAllowedOrigins: origins,
+		CookieSecure:       cookieSecure,
 		CookieSameSite:     cookieSameSite,
 		CookieDomain:       cookieDomain,
 		TrustProxyHeaders:  trustProxyHeaders,
@@ -236,8 +247,8 @@ func (c Config) Validate() error {
 	switch c.CookieSameSite {
 	case "", "lax", "strict":
 	case "none":
-		if c.AppEnv != "production" && c.AppEnv != "staging" {
-			errs = append(errs, errors.New("COOKIE_SAMESITE=none requires APP_ENV=staging or APP_ENV=production (Secure cookies over HTTPS)"))
+		if !c.CookieSecure {
+			errs = append(errs, errors.New("COOKIE_SAMESITE=none requires COOKIE_SECURE=true (HTTPS)"))
 		}
 	default:
 		errs = append(errs, fmt.Errorf("COOKIE_SAMESITE must be one of lax, none, strict (got %q)", c.CookieSameSite))

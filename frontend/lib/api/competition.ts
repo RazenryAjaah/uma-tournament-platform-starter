@@ -516,8 +516,16 @@ export function subscribeTournamentWS(
   let timer: ReturnType<typeof setTimeout> | null = null;
   let lastVersion = 0;
 
-  const base = resolveApiBaseUrl().replace(/^http/, "ws");
-  const wsUrl = `${base}/ws/v1/public/tournaments/${encodeURIComponent(slug)}`;
+  const apiBase = resolveApiBaseUrl();
+  const wsOrigin = (
+    process.env.NEXT_PUBLIC_WS_BASE_URL ||
+    apiBase ||
+    window.location.origin
+  )
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/^http/, "ws");
+  const wsUrl = `${wsOrigin}/ws/v1/public/tournaments/${encodeURIComponent(slug)}`;
 
   function connect() {
     if (closed) return;

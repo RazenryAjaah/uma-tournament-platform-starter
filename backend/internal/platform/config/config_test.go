@@ -118,3 +118,17 @@ func TestLoadRejectsSameSiteNoneInDevelopment(t *testing.T) {
 		t.Fatalf("expected COOKIE_SAMESITE=none error in development, got %v", err)
 	}
 }
+
+func TestLoadAllowsCookieSecureOverrideForHTTPStaging(t *testing.T) {
+	cfg, err := Load(mapLookup(map[string]string{
+		"APP_ENV":       "production",
+		"DATABASE_URL":  "postgres://uma_app:secret@postgres:5432/uma_tournament",
+		"COOKIE_SECURE": "false",
+	}))
+	if err != nil {
+		t.Fatalf("expected valid config with COOKIE_SECURE=false, got %v", err)
+	}
+	if cfg.CookieSecure {
+		t.Fatal("expected CookieSecure=false when overridden")
+	}
+}

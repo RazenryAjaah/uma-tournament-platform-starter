@@ -56,7 +56,7 @@ func run() error {
 	}
 
 	// Explicit manual constructor injection for domain modules.
-	secureCookie := cfg.AppEnv == "production" || cfg.AppEnv == "staging"
+	secureCookie := cfg.CookieSecure
 	cookieSameSite := identity.ParseSameSite(cfg.CookieSameSite)
 	identityRepo := identity.NewRepository(dbPool)
 	identitySvc := identity.NewService(identityRepo)

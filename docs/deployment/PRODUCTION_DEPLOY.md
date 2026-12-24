@@ -35,13 +35,13 @@ Panduan resmi untuk men-deploy **OWI — Portal Pendaftaran Turnamen Uma Musume*
 2. Salin seluruh isi dari file [`.env.dokploy.example`](../../.env.dokploy.example) lalu ganti placeholder dengan nilai produksi Anda:
    - `POSTGRES_PASSWORD`: minimal 32 karakter acak **URL-safe alfanumerik** (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`) — hindari simbol seperti `@`, `/`, `:`, `?`, `#`, `%` karena diinterpolasi ke `DATABASE_URL`.
    - `REDIS_PASSWORD`: minimal 32 karakter acak yang berbeda dari password Postgres.
-   - `CORS_ALLOWED_ORIGINS`: URL HTTPS frontend persis tanpa path, misal `https://owi.domainanda.com`.
-   - `NEXT_PUBLIC_API_BASE_URL`: URL HTTPS backend persis, misal `https://api.owi.domainanda.com`.
+   - `CORS_ALLOWED_ORIGINS`: URL frontend persis tanpa `/` di akhir, misal `https://owi.domainanda.com`.
+   - `NEXT_PUBLIC_API_BASE_URL`: disarankan **`same-origin`** (default di `compose.dokploy.yml`). Dengan `same-origin`, seluruh request browser `/api/v1/*` diteruskan langsung oleh Next.js ke `http://backend:8080` lewat jaringan internal Docker — bebas masalah CORS, bebas masalah cross-site cookie (`*.sslip.io` / `*.traefik.me`), dan cukup pakai **1 domain frontend**!
+   - `NEXT_PUBLIC_WS_BASE_URL` *(opsional)*: isi `https://api.owi.domainanda.com` jika Anda juga membuka domain `backend:8080` untuk live WebSocket.
    - `DISCORD_PUBLIC_BASE_URL`: sama dengan URL frontend, misal `https://owi.domainanda.com`.
    - `TRUST_PROXY_HEADERS=true`: aktifkan agar audit log & session mencatat IP asli pengunjung dari header Traefik.
-   - `COOKIE_SAMESITE`:
-     - Gunakan **`lax`** jika frontend & backend berada di root domain yang sama (misal `owi.domainanda.com` dan `api.owi.domainanda.com`).
-     - Gunakan **`none`** jika Anda testing memakai domain gratis Dokploy **`*.traefik.me`** atau dua domain berbeda (misal `app.domainA.com` + `api.domainB.com`), karena `traefik.me` masuk Public Suffix List sehingga dianggap cross-site oleh browser. Wajib HTTPS (`APP_ENV=production`).
+   - `COOKIE_SECURE`: biarkan kosong (otomatis `true` di production untuk HTTPS). **Hanya** set `COOKIE_SECURE=false` sementara jika masih testing lewat `http://*.sslip.io` tanpa SSL.
+   - `COOKIE_SAMESITE`: gunakan **`lax`** saat memakai `NEXT_PUBLIC_API_BASE_URL=same-origin` atau dua subdomain di root domain yang sama; gunakan **`none`** hanya jika frontend memanggil domain API terpisah yang cross-site melalui HTTPS.
 3. Klik **Save**.
 
 > **Penting tentang `NEXT_PUBLIC_API_BASE_URL`:** Variabel `NEXT_PUBLIC_*` di-bundle ke JavaScript Next.js pada saat **build Docker**. Jika Anda mengubah `NEXT_PUBLIC_API_BASE_URL` di tab Environment, jalankan **Deploy / Rebuild** agar image `frontend` terbangun ulang dengan URL baru.
