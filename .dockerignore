@@ -1,0 +1,16 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+coverage/
+backend/bin/
+backend/tmp/
+frontend/node_modules/
+frontend/.next/
+frontend/out/

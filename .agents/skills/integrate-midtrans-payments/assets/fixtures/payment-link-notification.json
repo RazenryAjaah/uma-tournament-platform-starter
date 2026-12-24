@@ -1,0 +1,17 @@
+{
+  "_comment": "Payment Link notification (reusable link, second buyer). signature_key generated with MIDTRANS_SIGNATURE_SECRET_KEY=SB-signature-secret-test. Use to verify reusable-link reconciliation keys on transaction_id (not order_id), preventing the second buyer's payment from being mistaken for a duplicate of the first.",
+  "transaction_time": "2026-06-04 12:30:00",
+  "transaction_status": "settlement",
+  "transaction_id": "44444444-5555-6666-7777-888888888801",
+  "status_message": "midtrans payment notification",
+  "status_code": "200",
+  "signature_key": "cf8157d6579688073fd65d5da5a221127d07dfdbb3b8e43ed3ba1af1021ab89fb1cd691642a418ceee07a4d22979fad7ddfee80f3c26b0a7be0349bf758faa3c",
+  "settlement_time": "2026-06-04 12:30:25",
+  "payment_type": "gopay",
+  "order_id": "ORDER-payment-link-0001",
+  "payment_link_id": "55555555-6666-7777-8888-999999999991",
+  "merchant_id": "G000000000",
+  "gross_amount": "275000.00",
+  "fraud_status": "accept",
+  "currency": "IDR"
+}

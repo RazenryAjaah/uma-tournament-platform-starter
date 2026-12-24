@@ -1,0 +1,14 @@
+.git
+.gitignore
+.env
+.env.*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+*.exe
+*.out
+coverage/
+bin/
+tmp/
