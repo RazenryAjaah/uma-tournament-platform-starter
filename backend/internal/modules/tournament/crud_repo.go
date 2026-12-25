@@ -20,13 +20,16 @@ type UpdateTournamentInput struct {
 	Description          string
 	CompetitionMode      string
 	DraftMode            string
+	DraftScope           string
 	FormatType           string
 	RegistrationType     string
 	EntryFeeAmount       int64
 	EntryFeeCurrency     string
 	PaymentInstructions  string
 	MaxParticipants      int
+	MaxTeams             int
 	TeamSize             int
+	RaceConditions       *TournamentRaceConditions
 	StartsAt             *time.Time
 	RegistrationClosesAt *time.Time
 	CheckInStartsAt      *time.Time
@@ -65,7 +68,13 @@ func (r *Repository) updateTournament(
 		return Tournament{}, fmt.Errorf("%w: tournament configuration can only be edited in draft or configured status (current: %s)", ErrInvalidTransition, currentStatus)
 	}
 
+	rcJSON, err := marshalRaceConditions(in.RaceConditions)
+	if err != nil {
+		return Tournament{}, fmt.Errorf("marshal race conditions: %w", err)
+	}
+
 	var t Tournament
+	var rawRC []byte
 	if err := tx.QueryRow(
 		ctx,
 		`UPDATE tournaments
@@ -73,43 +82,47 @@ func (r *Repository) updateTournament(
 		        description = $4,
 		        competition_mode = $5,
 		        draft_mode = $6,
-		        format_type = $7,
-		        registration_type = $8,
-		        entry_fee_amount = $9,
-		        entry_fee_currency = $10,
-		        payment_instructions = $11,
-		        max_participants = $12,
-		        team_size = $13,
-		        starts_at = $14,
-		        registration_closes_at = $15,
-		        check_in_starts_at = $16,
-		        check_in_ends_at = $17,
-		        draft_starts_at = $18,
-		        prize_pool = $19,
-		        rules_summary = $20,
+		        draft_scope = $7,
+		        format_type = $8,
+		        registration_type = $9,
+		        entry_fee_amount = $10,
+		        entry_fee_currency = $11,
+		        payment_instructions = $12,
+		        max_participants = $13,
+		        max_teams = $14,
+		        team_size = $15,
+		        race_conditions = $16,
+		        starts_at = $17,
+		        registration_closes_at = $18,
+		        check_in_starts_at = $19,
+		        check_in_ends_at = $20,
+		        draft_starts_at = $21,
+		        prize_pool = $22,
+		        rules_summary = $23,
 		        updated_at = NOW()
 		  WHERE id = $1 AND organization_id = $2
 		 RETURNING id::text, organization_id::text, slug, title, description, game_code, status,
-		           competition_mode, draft_mode, format_type, registration_type,
+		           competition_mode, draft_mode, draft_scope, format_type, registration_type,
 		           entry_fee_amount, entry_fee_currency, payment_instructions,
-		           max_participants, team_size, starts_at, registration_closes_at,
+		           max_participants, max_teams, team_size, race_conditions, starts_at, registration_closes_at,
 		           check_in_starts_at, check_in_ends_at, draft_starts_at, prize_pool, rules_summary,
 		           created_by::text, created_at, updated_at`,
-		tournamentID, orgID, in.Title, in.Description, in.CompetitionMode, in.DraftMode,
+		tournamentID, orgID, in.Title, in.Description, in.CompetitionMode, in.DraftMode, in.DraftScope,
 		in.FormatType, in.RegistrationType, in.EntryFeeAmount, in.EntryFeeCurrency,
-		in.PaymentInstructions, in.MaxParticipants, in.TeamSize,
+		in.PaymentInstructions, in.MaxParticipants, in.MaxTeams, in.TeamSize, rcJSON,
 		in.StartsAt, in.RegistrationClosesAt, in.CheckInStartsAt, in.CheckInEndsAt, in.DraftStartsAt,
 		in.PrizePool, in.RulesSummary,
 	).Scan(
 		&t.ID, &t.OrganizationID, &t.Slug, &t.Title, &t.Description, &t.GameCode, &t.Status,
-		&t.CompetitionMode, &t.DraftMode, &t.FormatType, &t.RegistrationType,
+		&t.CompetitionMode, &t.DraftMode, &t.DraftScope, &t.FormatType, &t.RegistrationType,
 		&t.EntryFeeAmount, &t.EntryFeeCurrency, &t.PaymentInstructions,
-		&t.MaxParticipants, &t.TeamSize, &t.StartsAt, &t.RegistrationClosesAt,
+		&t.MaxParticipants, &t.MaxTeams, &t.TeamSize, &rawRC, &t.StartsAt, &t.RegistrationClosesAt,
 		&t.CheckInStartsAt, &t.CheckInEndsAt, &t.DraftStartsAt, &t.PrizePool, &t.RulesSummary,
 		&t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
 	); err != nil {
 		return Tournament{}, fmt.Errorf("update tournament: %w", err)
 	}
+	t.RaceConditions = unmarshalRaceConditions(rawRC)
 
 	if err := audit.Append(ctx, tx, audit.Entry{
 		ActorUserID:    &actorUserID,

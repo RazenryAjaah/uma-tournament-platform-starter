@@ -31,51 +31,62 @@ func (e *ValidationError) Error() string {
 type DraftTurnEntry struct {
 	ParticipantID string `json:"participant_id"`
 	UserID        string `json:"user_id,omitempty"`
+	TeamID        string `json:"team_id,omitempty"`
+	TeamName      string `json:"team_name,omitempty"`
 	DisplayName   string `json:"display_name"`
 	UmaID         string `json:"uma_id,omitempty"`
 }
 
 type DraftSession struct {
-	ID                     string           `json:"id"`
-	TournamentID           string           `json:"tournament_id"`
-	DraftMode              string           `json:"draft_mode"`
-	FormatStyle            string           `json:"format_style"`
-	Status                 string           `json:"status"`
-	CurrentPhase           string           `json:"current_phase"`
-	PreBansPerPlayer       int              `json:"pre_bans_per_player"`
-	PicksPerPlayer         int              `json:"picks_per_player"`
-	PostBansPerPlayer      int              `json:"post_bans_per_player"`
-	TurnSeconds            int              `json:"turn_seconds"`
-	TurnStartedAt          *time.Time       `json:"turn_started_at,omitempty"`
-	TurnDeadlineAt         *time.Time       `json:"turn_deadline_at,omitempty"`
-	PausedRemainingSeconds *int             `json:"paused_remaining_seconds,omitempty"`
-	ServerNow              time.Time        `json:"server_now"`
-	TurnOrder              []DraftTurnEntry `json:"turn_order"`
-	CurrentTurn            *DraftTurn       `json:"current_turn,omitempty"`
-	CurrentRound           int              `json:"current_round"`
-	CurrentPickNo          int              `json:"current_pick_no"`
-	CreatedAt              time.Time        `json:"created_at"`
+	ID                     string                 `json:"id"`
+	TournamentID           string                 `json:"tournament_id"`
+	MatchID                *string                `json:"match_id,omitempty"`
+	DraftScope             string                 `json:"draft_scope"`
+	DraftMode              string                 `json:"draft_mode"`
+	FormatStyle            string                 `json:"format_style"`
+	Status                 string                 `json:"status"`
+	CurrentPhase           string                 `json:"current_phase"`
+	IncludeTrackDraft      bool                   `json:"include_track_draft"`
+	TrackBansPerTeam       int                    `json:"track_bans_per_team"`
+	TrackPool              []TrackCatalogItem     `json:"track_pool,omitempty"`
+	SelectedTrack          *DraftedTrackCondition `json:"selected_track,omitempty"`
+	PreBansPerPlayer       int                    `json:"pre_bans_per_player"`
+	PicksPerPlayer         int                    `json:"picks_per_player"`
+	PostBansPerPlayer      int                    `json:"post_bans_per_player"`
+	TurnSeconds            int                    `json:"turn_seconds"`
+	TurnStartedAt          *time.Time             `json:"turn_started_at,omitempty"`
+	TurnDeadlineAt         *time.Time             `json:"turn_deadline_at,omitempty"`
+	PausedRemainingSeconds *int                   `json:"paused_remaining_seconds,omitempty"`
+	ServerNow              time.Time              `json:"server_now"`
+	TurnOrder              []DraftTurnEntry       `json:"turn_order"`
+	CurrentTurn            *DraftTurn             `json:"current_turn,omitempty"`
+	CurrentRound           int                    `json:"current_round"`
+	CurrentPickNo          int                    `json:"current_pick_no"`
+	CreatedAt              time.Time              `json:"created_at"`
 }
 
 type DraftPick struct {
-	ID                  string    `json:"id"`
-	DraftSessionID      string    `json:"draft_session_id"`
-	PickNumber          int       `json:"pick_number"`
-	RoundNumber         int       `json:"round_number"`
-	ActionType          string    `json:"action_type"`
-	ParticipantID       string    `json:"participant_id"`
-	ParticipantName     string    `json:"participant_name"`
-	TargetParticipantID *string   `json:"target_participant_id,omitempty"`
-	PickedItem          string    `json:"picked_item"`
-	UmapyoiCharaID      *int      `json:"umapyoi_chara_id,omitempty"`
-	UmaGameID           *int      `json:"uma_game_id,omitempty"`
-	UmaNameEN           string    `json:"uma_name_en,omitempty"`
-	UmaNameJP           string    `json:"uma_name_jp,omitempty"`
-	UmaThumbImg         string    `json:"uma_thumb_img,omitempty"`
-	UmaColorMain        string    `json:"uma_color_main,omitempty"`
-	PickedBy            string    `json:"picked_by"`
-	Notes               string    `json:"notes,omitempty"`
-	CreatedAt           time.Time `json:"created_at"`
+	ID                  string         `json:"id"`
+	DraftSessionID      string         `json:"draft_session_id"`
+	PickNumber          int            `json:"pick_number"`
+	RoundNumber         int            `json:"round_number"`
+	ActionType          string         `json:"action_type"`
+	ItemCategory        string         `json:"item_category"`
+	ParticipantID       string         `json:"participant_id"`
+	TeamID              *string        `json:"team_id,omitempty"`
+	ParticipantName     string         `json:"participant_name"`
+	TargetParticipantID *string        `json:"target_participant_id,omitempty"`
+	PickedItem          string         `json:"picked_item"`
+	UmapyoiCharaID      *int           `json:"umapyoi_chara_id,omitempty"`
+	UmaGameID           *int           `json:"uma_game_id,omitempty"`
+	UmaNameEN           string         `json:"uma_name_en,omitempty"`
+	UmaNameJP           string         `json:"uma_name_jp,omitempty"`
+	UmaThumbImg         string         `json:"uma_thumb_img,omitempty"`
+	UmaColorMain        string         `json:"uma_color_main,omitempty"`
+	Metadata            map[string]any `json:"metadata,omitempty"`
+	PickedBy            string         `json:"picked_by"`
+	Notes               string         `json:"notes,omitempty"`
+	CreatedAt           time.Time      `json:"created_at"`
 }
 
 type Stage struct {
@@ -90,6 +101,8 @@ type Stage struct {
 type MatchParticipant struct {
 	ParticipantID string `json:"participant_id"`
 	DisplayName   string `json:"display_name"`
+	TeamName      string `json:"team_name,omitempty"`
+	SeedNumber    *int   `json:"seed_number,omitempty"`
 	SlotNumber    int    `json:"slot_number"`
 }
 
@@ -109,16 +122,18 @@ type Match struct {
 }
 
 type Race struct {
-	ID             string `json:"id"`
-	MatchID        string `json:"match_id"`
-	RaceNumber     int    `json:"race_number"`
-	Title          string `json:"title"`
-	TrackName      string `json:"track_name"`
-	DistanceMeters int    `json:"distance_meters"`
-	Surface        string `json:"surface"`
-	Weather        string `json:"weather"`
-	Season         string `json:"season"`
-	Status         string `json:"status"`
+	ID              string `json:"id"`
+	MatchID         string `json:"match_id"`
+	RaceNumber      int    `json:"race_number"`
+	Title           string `json:"title"`
+	TrackName       string `json:"track_name"`
+	DistanceMeters  int    `json:"distance_meters"`
+	Surface         string `json:"surface"`
+	Direction       string `json:"direction"`
+	GroundCondition string `json:"ground_condition"`
+	Weather         string `json:"weather"`
+	Season          string `json:"season"`
+	Status          string `json:"status"`
 }
 
 type RaceResultEntry struct {
@@ -175,6 +190,7 @@ type Standing struct {
 
 type CompetitionSnapshot struct {
 	DraftSession        *DraftSession  `json:"draft_session,omitempty"`
+	DraftSessions       []DraftSession `json:"draft_sessions,omitempty"`
 	DraftPicks          []DraftPick    `json:"draft_picks"`
 	Stages              []Stage        `json:"stages"`
 	Matches             []Match        `json:"matches"`

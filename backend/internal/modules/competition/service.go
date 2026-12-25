@@ -92,9 +92,11 @@ func (s *Service) RecordDraftPick(
 	if in.ParticipantID != "" && !isUUID(in.ParticipantID) {
 		return DraftPick{}, ErrNotFound
 	}
-	in = s.enrichFromUmapyoi(ctx, in)
-	if len(in.PickedItem) < 1 || len(in.PickedItem) > 120 {
-		return DraftPick{}, &ValidationError{Fields: []httpserver.FieldError{{Field: "picked_item", Message: "select an Umamusume character or provide a pick name (1-120 chars)"}}}
+	if in.ActionType != "track_ban" && in.ActionType != "track_pick" && in.ActionType != "condition_pick" {
+		in = s.enrichFromUmapyoi(ctx, in)
+	}
+	if in.ActionType != "condition_pick" && (len(in.PickedItem) < 1 || len(in.PickedItem) > 120) {
+		return DraftPick{}, &ValidationError{Fields: []httpserver.FieldError{{Field: "picked_item", Message: "select a track, condition, or Umamusume character (1-120 chars)"}}}
 	}
 	slug, _, _, _, err := s.repo.getTournamentMeta(ctx, orgID, tournamentID)
 	if err != nil {
@@ -125,9 +127,11 @@ func (s *Service) RecordTournamentDraftAction(
 	if err != nil {
 		return DraftPick{}, err
 	}
-	in = s.enrichFromUmapyoi(ctx, in)
-	if len(in.PickedItem) < 1 || len(in.PickedItem) > 120 {
-		return DraftPick{}, &ValidationError{Fields: []httpserver.FieldError{{Field: "picked_item", Message: "select an Umamusume character (1-120 chars)"}}}
+	if in.ActionType != "track_ban" && in.ActionType != "track_pick" && in.ActionType != "condition_pick" {
+		in = s.enrichFromUmapyoi(ctx, in)
+	}
+	if in.ActionType != "condition_pick" && (len(in.PickedItem) < 1 || len(in.PickedItem) > 120) {
+		return DraftPick{}, &ValidationError{Fields: []httpserver.FieldError{{Field: "picked_item", Message: "select a track, condition, or Umamusume character (1-120 chars)"}}}
 	}
 	isOrganizer := actor.CanInTournament(orgID, tournamentID, identity.PermTournamentOps)
 	pick, err := s.repo.recordDraftPick(ctx, orgID, tournamentID, actor.User.ID, in, isOrganizer, requestID, ip)

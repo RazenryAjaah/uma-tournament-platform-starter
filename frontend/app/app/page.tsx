@@ -65,9 +65,12 @@ import {
 import {
   checkInParticipant,
   listMyRegistrations,
+  listMyTeamInvitations,
+  respondTeamInvitation,
   submitPaymentProof,
   withdrawMyRegistration,
   type RegistrationRecord,
+  type TeamInvitation,
 } from "@/lib/api/tournaments";
 
 declare global {
@@ -90,6 +93,7 @@ export default function PlayerPortalPage() {
   const { principal, loading: authLoading, refreshSession } = useAuth();
   const { pushToast } = useToast();
   const [registrations, setRegistrations] = useState<RegistrationRecord[]>([]);
+  const [teamInvites, setTeamInvites] = useState<TeamInvitation[]>([]);
   const [payConfig, setPayConfig] = useState<PublicPaymentConfig | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -179,8 +183,12 @@ export default function PlayerPortalPage() {
     setLoading(true);
     setError(null);
     try {
-      const list = await listMyRegistrations();
+      const [list, invites] = await Promise.all([
+        listMyRegistrations(),
+        listMyTeamInvitations().catch(() => [] as TeamInvitation[]),
+      ]);
       setRegistrations(list);
+      setTeamInvites(invites);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to load registrations.",
@@ -491,6 +499,83 @@ export default function PlayerPortalPage() {
               </form>
             </CardContent>
           </Card>
+
+          {/* Incoming Direct Team Invitations from Team Captains */}
+          {teamInvites.length > 0 ? (
+            <Card className="border-emerald-500/40 bg-emerald-950/15">
+              <CardHeader className="pb-3">
+                <CardTitle className="text-base">
+                  Undangan Tim Masuk ({teamInvites.length})
+                </CardTitle>
+                <CardDescription>
+                  Kapten tim mengundang kamu bergabung ke roster. Terima untuk langsung masuk ke tim
+                  (tanpa biaya tambahan).
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="flex flex-col gap-3">
+                {teamInvites.map((inv) => (
+                  <div
+                    key={inv.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/70 p-3.5"
+                  >
+                    <div className="flex flex-col gap-0.5 text-sm">
+                      <span className="font-semibold text-foreground">
+                        Tim {inv.team_name} — {inv.tournament_title}
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        Diundang oleh Kapten {inv.invited_by_name}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        size="sm"
+                        disabled={busyId === inv.id}
+                        onClick={async () => {
+                          setBusyId(inv.id);
+                          setActionError(null);
+                          try {
+                            await respondTeamInvitation(inv.id, {
+                              decision: "accept",
+                              entry_display_name: profileName || principal.user.display_name,
+                              uma_id: profileUmaId || principal.user.uma_id || undefined,
+                            });
+                            setFeedback(`Berhasil bergabung ke tim ${inv.team_name}!`);
+                            await loadRegistrations();
+                          } catch (err) {
+                            setActionError(
+                              err instanceof Error ? err.message : "Gagal menerima undangan.",
+                            );
+                          } finally {
+                            setBusyId(null);
+                          }
+                        }}
+                      >
+                        <CheckCircle2Icon data-icon="inline-start" aria-hidden="true" />
+                        Terima &amp; Gabung
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busyId === inv.id}
+                        onClick={async () => {
+                          setBusyId(inv.id);
+                          try {
+                            await respondTeamInvitation(inv.id, { decision: "decline" });
+                            await loadRegistrations();
+                          } finally {
+                            setBusyId(null);
+                          }
+                        }}
+                      >
+                        <XCircleIcon data-icon="inline-start" aria-hidden="true" />
+                        Tolak
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          ) : null}
 
           {registrations.length === 0 ? (
             <Empty className="border">

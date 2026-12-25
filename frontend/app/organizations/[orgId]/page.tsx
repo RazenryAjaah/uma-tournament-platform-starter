@@ -112,8 +112,13 @@ function slugify(value: string): string {
 }
 
 const COMP_MODE_LABELS: Record<"individual" | "team", string> = {
-  individual: "Individual",
-  team: "Team",
+  individual: "Individual (Max 64 Pemain · Tanpa Draft)",
+  team: "Team (Max 6 Tim / 18 Pemain · Draft Track → Uma)",
+};
+
+const DRAFT_SCOPE_LABELS: Record<"per_match" | "global", string> = {
+  per_match: "Per Match (2 Tim Head-to-Head)",
+  global: "Global (Seluruh Tim Sekaligus)",
 };
 
 const DRAFT_MODE_LABELS: Record<"none" | "organizer_draft" | "player_draft", string> = {
@@ -167,12 +172,23 @@ export default function OrganizationDetailPage() {
   const [tTitle, setTTitle] = useState("");
   const [tDesc, setTDesc] = useState("");
   const [tMode, setTMode] = useState<"individual" | "team">("individual");
-  const [tDraft, setTDraft] = useState<"none" | "organizer_draft" | "player_draft">("organizer_draft");
+  const [tDraft, setTDraft] = useState<"none" | "organizer_draft" | "player_draft">("player_draft");
+  const [tDraftScope, setTDraftScope] = useState<"per_match" | "global">("per_match");
   const [tRegType, setTRegType] = useState<"free" | "paid">("free");
   const [tFee, setTFee] = useState("0");
-  const [tMax, setTMax] = useState("32");
+  const [tMax, setTMax] = useState("64");
+  const [tMaxTeams, setTMaxTeams] = useState("6");
   const [tTeamSize, setTTeamSize] = useState("3");
   const [tPayInstr, setTPayInstr] = useState("");
+  // Individual organizer-preset Track & Condition state
+  const [rcTrack, setRcTrack] = useState("Tokyo");
+  const [rcDistance, setRcDistance] = useState("2400");
+  const [rcSurface, setRcSurface] = useState<"turf" | "dirt">("turf");
+  const [rcDirection, setRcDirection] = useState<"right" | "left" | "straight">("left");
+  const [rcGround, setRcGround] = useState<"firm" | "good" | "soft" | "heavy">("firm");
+  const [rcWeather, setRcWeather] = useState<"sunny" | "cloudy" | "rainy" | "snowy">("sunny");
+  const [rcSeason, setRcSeason] = useState<"spring" | "summer" | "autumn" | "winter">("spring");
+  const [rcNotes, setRcNotes] = useState("");
   const [creatingTourn, setCreatingTourn] = useState(false);
   const [tournError, setTournError] = useState<string | null>(null);
   const [tournSuccess, setTournSuccess] = useState<string | null>(null);
@@ -364,20 +380,41 @@ export default function OrganizationDetailPage() {
 
     try {
       const feeNum = tRegType === "paid" ? Number(tFee) || 0 : 0;
-      const maxNum = Number(tMax) || 32;
+      const isTeam = tMode === "team";
+      const teamSz = isTeam ? Math.min(6, Math.max(2, Number(tTeamSize) || 3)) : 1;
+      const maxTms = isTeam ? Math.min(6, Math.max(2, Number(tMaxTeams) || 6)) : 6;
+      const maxNum = isTeam
+        ? Math.min(18, maxTms * teamSz)
+        : Math.min(64, Math.max(2, Number(tMax) || 64));
       const created = await createOrgTournament(orgId, {
         slug: tSlug,
         title: tTitle,
         description: tDesc,
         competition_mode: tMode,
-        draft_mode: tDraft,
+        draft_mode: isTeam ? tDraft : "none",
+        draft_scope: isTeam ? tDraftScope : "global",
         format_type: "single_elimination",
         registration_type: tRegType,
         entry_fee_amount: feeNum,
         entry_fee_currency: "IDR",
         payment_instructions: tPayInstr,
         max_participants: maxNum,
-        team_size: tMode === "team" ? Math.max(2, Number(tTeamSize) || 3) : 1,
+        max_teams: maxTms,
+        team_size: teamSz,
+        race_conditions: !isTeam
+          ? {
+              default: {
+                track_name: rcTrack.trim() || "Tokyo",
+                distance_meters: Number(rcDistance) || 2400,
+                surface: rcSurface,
+                direction: rcDirection,
+                ground_condition: rcGround,
+                weather: rcWeather,
+                season: rcSeason,
+                notes: rcNotes.trim() || undefined,
+              },
+            }
+          : undefined,
       });
       setTSlug("");
       setTSlugTouched(false);
@@ -644,55 +681,238 @@ export default function OrganizationDetailPage() {
                             <SelectContent>
                               <SelectGroup>
                                 <SelectItem value="individual">
-                                  Individual
+                                  Individual (Max 64 Pemain · Tanpa Draft)
                                 </SelectItem>
-                                <SelectItem value="team">Team</SelectItem>
+                                <SelectItem value="team">
+                                  Team (Max 6 Tim / 18 Pemain · Draft Track → Uma)
+                                </SelectItem>
                               </SelectGroup>
                             </SelectContent>
                           </Select>
                         </Field>
                         {tMode === "team" ? (
-                          <Field>
-                            <FieldLabel htmlFor="t-team-size">
-                              Team size (members per team)
-                            </FieldLabel>
-                            <Input
-                              id="t-team-size"
-                              type="number"
-                              min={2}
-                              max={20}
-                              value={tTeamSize}
-                              onChange={(e) => setTTeamSize(e.target.value)}
-                            />
-                          </Field>
-                        ) : null}
-                        <Field>
-                          <FieldLabel>Draft mode</FieldLabel>
-                          <Select
-                            value={tDraft}
-                            onValueChange={(v) => {
-                              if (v)
-                                setTDraft(
-                                  v as "none" | "organizer_draft" | "player_draft",
-                                );
-                            }}
-                          >
-                            <SelectTrigger className="w-full">
-                              <SelectValue>{DRAFT_MODE_LABELS[tDraft]}</SelectValue>
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectGroup>
-                                <SelectItem value="none">No Draft</SelectItem>
-                                <SelectItem value="organizer_draft">
-                                  Organizer Draft (UmaDrafter)
-                                </SelectItem>
-                                <SelectItem value="player_draft">
-                                  Player Draft (UmaDrafter)
-                                </SelectItem>
-                              </SelectGroup>
-                            </SelectContent>
-                          </Select>
-                        </Field>
+                          <>
+                            <div className="grid grid-cols-2 gap-3">
+                              <Field>
+                                <FieldLabel htmlFor="t-max-teams">
+                                  Max Tim (2–6)
+                                </FieldLabel>
+                                <Input
+                                  id="t-max-teams"
+                                  type="number"
+                                  min={2}
+                                  max={6}
+                                  value={tMaxTeams}
+                                  onChange={(e) => setTMaxTeams(e.target.value)}
+                                />
+                              </Field>
+                              <Field>
+                                <FieldLabel htmlFor="t-team-size">
+                                  Pemain / Tim
+                                </FieldLabel>
+                                <Input
+                                  id="t-team-size"
+                                  type="number"
+                                  min={2}
+                                  max={6}
+                                  value={tTeamSize}
+                                  onChange={(e) => setTTeamSize(e.target.value)}
+                                />
+                              </Field>
+                            </div>
+                            <Field>
+                              <FieldLabel>Cakupan Draft Tim</FieldLabel>
+                              <Select
+                                value={tDraftScope}
+                                onValueChange={(v) => {
+                                  if (v) setTDraftScope(v as "per_match" | "global");
+                                }}
+                              >
+                                <SelectTrigger className="w-full">
+                                  <SelectValue>{DRAFT_SCOPE_LABELS[tDraftScope]}</SelectValue>
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <SelectGroup>
+                                    <SelectItem value="per_match">
+                                      Per Match (2 Tim Head-to-Head)
+                                    </SelectItem>
+                                    <SelectItem value="global">
+                                      Global (Seluruh Tim Sekaligus)
+                                    </SelectItem>
+                                  </SelectGroup>
+                                </SelectContent>
+                              </Select>
+                            </Field>
+                            <Field>
+                              <FieldLabel>Draft mode</FieldLabel>
+                              <Select
+                                value={tDraft}
+                                onValueChange={(v) => {
+                                  if (v)
+                                    setTDraft(
+                                      v as "none" | "organizer_draft" | "player_draft",
+                                    );
+                                }}
+                              >
+                                <SelectTrigger className="w-full">
+                                  <SelectValue>{DRAFT_MODE_LABELS[tDraft]}</SelectValue>
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <SelectGroup>
+                                    <SelectItem value="player_draft">
+                                      Player Draft (Kapten Tim)
+                                    </SelectItem>
+                                    <SelectItem value="organizer_draft">
+                                      Organizer Draft (Panitia)
+                                    </SelectItem>
+                                    <SelectItem value="none">No Draft</SelectItem>
+                                  </SelectGroup>
+                                </SelectContent>
+                              </Select>
+                            </Field>
+                          </>
+                        ) : (
+                          <div className="flex flex-col gap-3 rounded-xl border border-emerald-500/30 bg-emerald-950/15 p-3">
+                            <div className="text-xs font-semibold text-emerald-300">
+                              Preset Track &amp; Kondisi Race (Individual · Tanpa Draft)
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                              <Field>
+                                <FieldLabel htmlFor="rc-track">Racecourse</FieldLabel>
+                                <Input
+                                  id="rc-track"
+                                  value={rcTrack}
+                                  onChange={(e) => setRcTrack(e.target.value)}
+                                  placeholder="Tokyo / Nakayama / Kyoto"
+                                />
+                              </Field>
+                              <Field>
+                                <FieldLabel htmlFor="rc-dist">Jarak (meter)</FieldLabel>
+                                <Input
+                                  id="rc-dist"
+                                  type="number"
+                                  min={1000}
+                                  max={3600}
+                                  value={rcDistance}
+                                  onChange={(e) => setRcDistance(e.target.value)}
+                                />
+                              </Field>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                              <Field>
+                                <FieldLabel>Surface</FieldLabel>
+                                <Select
+                                  value={rcSurface}
+                                  onValueChange={(v) => v && setRcSurface(v as "turf" | "dirt")}
+                                >
+                                  <SelectTrigger className="w-full">
+                                    <SelectValue>{rcSurface.toUpperCase()}</SelectValue>
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectGroup>
+                                      <SelectItem value="turf">TURF</SelectItem>
+                                      <SelectItem value="dirt">DIRT</SelectItem>
+                                    </SelectGroup>
+                                  </SelectContent>
+                                </Select>
+                              </Field>
+                              <Field>
+                                <FieldLabel>Arah</FieldLabel>
+                                <Select
+                                  value={rcDirection}
+                                  onValueChange={(v) =>
+                                    v && setRcDirection(v as "right" | "left" | "straight")
+                                  }
+                                >
+                                  <SelectTrigger className="w-full">
+                                    <SelectValue>{rcDirection}</SelectValue>
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectGroup>
+                                      <SelectItem value="left">Left</SelectItem>
+                                      <SelectItem value="right">Right</SelectItem>
+                                      <SelectItem value="straight">Straight</SelectItem>
+                                    </SelectGroup>
+                                  </SelectContent>
+                                </Select>
+                              </Field>
+                            </div>
+                            <div className="grid grid-cols-3 gap-2">
+                              <Field>
+                                <FieldLabel>Kondisi</FieldLabel>
+                                <Select
+                                  value={rcGround}
+                                  onValueChange={(v) =>
+                                    v && setRcGround(v as "firm" | "good" | "soft" | "heavy")
+                                  }
+                                >
+                                  <SelectTrigger className="w-full">
+                                    <SelectValue>{rcGround}</SelectValue>
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectGroup>
+                                      <SelectItem value="firm">Firm</SelectItem>
+                                      <SelectItem value="good">Good</SelectItem>
+                                      <SelectItem value="soft">Soft</SelectItem>
+                                      <SelectItem value="heavy">Heavy</SelectItem>
+                                    </SelectGroup>
+                                  </SelectContent>
+                                </Select>
+                              </Field>
+                              <Field>
+                                <FieldLabel>Cuaca</FieldLabel>
+                                <Select
+                                  value={rcWeather}
+                                  onValueChange={(v) =>
+                                    v && setRcWeather(v as "sunny" | "cloudy" | "rainy" | "snowy")
+                                  }
+                                >
+                                  <SelectTrigger className="w-full">
+                                    <SelectValue>{rcWeather}</SelectValue>
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectGroup>
+                                      <SelectItem value="sunny">Sunny</SelectItem>
+                                      <SelectItem value="cloudy">Cloudy</SelectItem>
+                                      <SelectItem value="rainy">Rainy</SelectItem>
+                                      <SelectItem value="snowy">Snowy</SelectItem>
+                                    </SelectGroup>
+                                  </SelectContent>
+                                </Select>
+                              </Field>
+                              <Field>
+                                <FieldLabel>Musim</FieldLabel>
+                                <Select
+                                  value={rcSeason}
+                                  onValueChange={(v) =>
+                                    v && setRcSeason(v as "spring" | "summer" | "autumn" | "winter")
+                                  }
+                                >
+                                  <SelectTrigger className="w-full">
+                                    <SelectValue>{rcSeason}</SelectValue>
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectGroup>
+                                      <SelectItem value="spring">Spring</SelectItem>
+                                      <SelectItem value="summer">Summer</SelectItem>
+                                      <SelectItem value="autumn">Autumn</SelectItem>
+                                      <SelectItem value="winter">Winter</SelectItem>
+                                    </SelectGroup>
+                                  </SelectContent>
+                                </Select>
+                              </Field>
+                            </div>
+                            <Field>
+                              <FieldLabel htmlFor="rc-notes">Catatan Kondisi (opsional)</FieldLabel>
+                              <Input
+                                id="rc-notes"
+                                value={rcNotes}
+                                onChange={(e) => setRcNotes(e.target.value)}
+                                placeholder="misal: Mood Great, tanpa batas support card"
+                              />
+                            </Field>
+                          </div>
+                        )}
                         <Field>
                           <FieldLabel>Registration type</FieldLabel>
                           <Select
@@ -708,7 +928,7 @@ export default function OrganizationDetailPage() {
                               <SelectGroup>
                                 <SelectItem value="free">Free</SelectItem>
                                 <SelectItem value="paid">
-                                  Paid (Manual Finance Verification)
+                                  Paid (Midtrans Snap + Manual Finance)
                                 </SelectItem>
                               </SelectGroup>
                             </SelectContent>
@@ -718,7 +938,7 @@ export default function OrganizationDetailPage() {
                           <>
                             <Field>
                               <FieldLabel htmlFor="t-fee">
-                                Entry fee (IDR)
+                                {tMode === "team" ? "Biaya per Tim (IDR)" : "Biaya per Pemain (IDR)"}
                               </FieldLabel>
                               <Input
                                 id="t-fee"
@@ -742,19 +962,34 @@ export default function OrganizationDetailPage() {
                             </Field>
                           </>
                         ) : null}
-                        <Field>
-                          <FieldLabel htmlFor="t-max">
-                            Max participants
-                          </FieldLabel>
-                          <Input
-                            id="t-max"
-                            type="number"
-                            min={2}
-                            max={2048}
-                            value={tMax}
-                            onChange={(e) => setTMax(e.target.value)}
-                          />
-                        </Field>
+                        {tMode === "individual" ? (
+                          <Field>
+                            <FieldLabel htmlFor="t-max">
+                              Max Pemain Individual (2–64)
+                            </FieldLabel>
+                            <Input
+                              id="t-max"
+                              type="number"
+                              min={2}
+                              max={64}
+                              value={tMax}
+                              onChange={(e) => setTMax(e.target.value)}
+                            />
+                          </Field>
+                        ) : (
+                          <p className="text-xs text-muted-foreground">
+                            Kapasitas otomatis:{" "}
+                            <span className="font-mono font-semibold text-foreground">
+                              {Math.min(6, Number(tMaxTeams) || 6)} Tim ·{" "}
+                              {Math.min(
+                                18,
+                                (Math.min(6, Number(tMaxTeams) || 6)) *
+                                  (Number(tTeamSize) || 3),
+                              )}{" "}
+                              Pemain Maksimal
+                            </span>
+                          </p>
+                        )}
                       </FieldGroup>
 
                       <Button

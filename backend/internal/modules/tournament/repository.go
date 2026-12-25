@@ -34,13 +34,16 @@ type createTournamentParams struct {
 	Description          string
 	CompetitionMode      string
 	DraftMode            string
+	DraftScope           string
 	FormatType           string
 	RegistrationType     string
 	EntryFeeAmount       int64
 	EntryFeeCurrency     string
 	PaymentInstructions  string
 	MaxParticipants      int
+	MaxTeams             int
 	TeamSize             int
+	RaceConditions       *TournamentRaceConditions
 	StartsAt             *time.Time
 	RegistrationClosesAt *time.Time
 	CheckInStartsAt      *time.Time
@@ -60,35 +63,42 @@ func (r *Repository) createTournament(ctx context.Context, p createTournamentPar
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	rcJSON, err := marshalRaceConditions(p.RaceConditions)
+	if err != nil {
+		return Tournament{}, fmt.Errorf("marshal race conditions: %w", err)
+	}
+
 	var t Tournament
+	var rawRC []byte
 	const q = `
 INSERT INTO tournaments (
-	organization_id, slug, title, description, competition_mode, draft_mode,
+	organization_id, slug, title, description, competition_mode, draft_mode, draft_scope,
 	format_type, registration_type, entry_fee_amount, entry_fee_currency,
-	payment_instructions, max_participants, team_size, starts_at,
+	payment_instructions, max_participants, max_teams, team_size, race_conditions, starts_at,
 	registration_closes_at, check_in_starts_at, check_in_ends_at, draft_starts_at,
 	prize_pool, rules_summary, created_by
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
 RETURNING id::text, organization_id::text, slug, title, description, game_code, status,
-          competition_mode, draft_mode, format_type, registration_type, entry_fee_amount,
-          entry_fee_currency, payment_instructions, max_participants, team_size,
+          competition_mode, draft_mode, draft_scope, format_type, registration_type, entry_fee_amount,
+          entry_fee_currency, payment_instructions, max_participants, max_teams, team_size, race_conditions,
           starts_at, registration_closes_at, check_in_starts_at, check_in_ends_at,
           draft_starts_at, prize_pool, rules_summary, created_by::text, created_at, updated_at`
 
 	err = tx.QueryRow(
 		ctx, q,
-		p.OrganizationID, p.Slug, p.Title, p.Description, p.CompetitionMode, p.DraftMode,
+		p.OrganizationID, p.Slug, p.Title, p.Description, p.CompetitionMode, p.DraftMode, p.DraftScope,
 		p.FormatType, p.RegistrationType, p.EntryFeeAmount, p.EntryFeeCurrency,
-		p.PaymentInstructions, p.MaxParticipants, p.TeamSize, p.StartsAt,
+		p.PaymentInstructions, p.MaxParticipants, p.MaxTeams, p.TeamSize, rcJSON, p.StartsAt,
 		p.RegistrationClosesAt, p.CheckInStartsAt, p.CheckInEndsAt, p.DraftStartsAt,
 		p.PrizePool, p.RulesSummary, p.ActorUserID,
 	).Scan(
 		&t.ID, &t.OrganizationID, &t.Slug, &t.Title, &t.Description, &t.GameCode, &t.Status,
-		&t.CompetitionMode, &t.DraftMode, &t.FormatType, &t.RegistrationType, &t.EntryFeeAmount,
-		&t.EntryFeeCurrency, &t.PaymentInstructions, &t.MaxParticipants, &t.TeamSize,
+		&t.CompetitionMode, &t.DraftMode, &t.DraftScope, &t.FormatType, &t.RegistrationType, &t.EntryFeeAmount,
+		&t.EntryFeeCurrency, &t.PaymentInstructions, &t.MaxParticipants, &t.MaxTeams, &t.TeamSize, &rawRC,
 		&t.StartsAt, &t.RegistrationClosesAt, &t.CheckInStartsAt, &t.CheckInEndsAt,
 		&t.DraftStartsAt, &t.PrizePool, &t.RulesSummary, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
 	)
+	t.RaceConditions = unmarshalRaceConditions(rawRC)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -132,8 +142,8 @@ func (r *Repository) listOrgTournaments(ctx context.Context, orgID string, limit
 
 	const q = `
 SELECT t.id::text, t.organization_id::text, t.slug, t.title, t.description, t.game_code, t.status,
-       t.competition_mode, t.draft_mode, t.format_type, t.registration_type, t.entry_fee_amount,
-       t.entry_fee_currency, t.payment_instructions, t.max_participants, t.team_size,
+       t.competition_mode, t.draft_mode, t.draft_scope, t.format_type, t.registration_type, t.entry_fee_amount,
+       t.entry_fee_currency, t.payment_instructions, t.max_participants, t.max_teams, t.team_size, t.race_conditions,
        (SELECT COUNT(*) FROM participants p WHERE p.tournament_id = t.id AND p.status NOT IN ('disqualified','withdrawn')) AS confirmed_count,
        t.starts_at, t.registration_closes_at, t.check_in_starts_at, t.check_in_ends_at,
        t.draft_starts_at, t.prize_pool, t.rules_summary,
@@ -153,10 +163,11 @@ SELECT t.id::text, t.organization_id::text, t.slug, t.title, t.description, t.ga
 	list := make([]Tournament, 0, limit)
 	for rows.Next() {
 		var t Tournament
+		var rawRC []byte
 		if err := rows.Scan(
 			&t.ID, &t.OrganizationID, &t.Slug, &t.Title, &t.Description, &t.GameCode, &t.Status,
-			&t.CompetitionMode, &t.DraftMode, &t.FormatType, &t.RegistrationType, &t.EntryFeeAmount,
-			&t.EntryFeeCurrency, &t.PaymentInstructions, &t.MaxParticipants, &t.TeamSize,
+			&t.CompetitionMode, &t.DraftMode, &t.DraftScope, &t.FormatType, &t.RegistrationType, &t.EntryFeeAmount,
+			&t.EntryFeeCurrency, &t.PaymentInstructions, &t.MaxParticipants, &t.MaxTeams, &t.TeamSize, &rawRC,
 			&t.ConfirmedCount, &t.StartsAt, &t.RegistrationClosesAt, &t.CheckInStartsAt, &t.CheckInEndsAt,
 			&t.DraftStartsAt, &t.PrizePool, &t.RulesSummary,
 			&t.DiscordGuildID, &t.DiscordChannelID, &t.DiscordRoleID, &t.DiscordAnnounceEnabled,
@@ -164,6 +175,7 @@ SELECT t.id::text, t.organization_id::text, t.slug, t.title, t.description, t.ga
 		); err != nil {
 			return nil, 0, fmt.Errorf("scan tournament: %w", err)
 		}
+		t.RaceConditions = unmarshalRaceConditions(rawRC)
 		list = append(list, t)
 	}
 	if err := rows.Err(); err != nil {
@@ -175,8 +187,8 @@ SELECT t.id::text, t.organization_id::text, t.slug, t.title, t.description, t.ga
 func (r *Repository) getOrgTournament(ctx context.Context, orgID, tournamentID string) (Tournament, error) {
 	const q = `
 SELECT t.id::text, t.organization_id::text, t.slug, t.title, t.description, t.game_code, t.status,
-       t.competition_mode, t.draft_mode, t.format_type, t.registration_type, t.entry_fee_amount,
-       t.entry_fee_currency, t.payment_instructions, t.max_participants, t.team_size,
+       t.competition_mode, t.draft_mode, t.draft_scope, t.format_type, t.registration_type, t.entry_fee_amount,
+       t.entry_fee_currency, t.payment_instructions, t.max_participants, t.max_teams, t.team_size, t.race_conditions,
        (SELECT COUNT(*) FROM participants p WHERE p.tournament_id = t.id AND p.status NOT IN ('disqualified','withdrawn')) AS confirmed_count,
        t.starts_at, t.registration_closes_at, t.check_in_starts_at, t.check_in_ends_at,
        t.draft_starts_at, t.prize_pool, t.rules_summary,
@@ -186,15 +198,17 @@ SELECT t.id::text, t.organization_id::text, t.slug, t.title, t.description, t.ga
  WHERE t.id = $1 AND t.organization_id = $2`
 
 	var t Tournament
+	var rawRC []byte
 	err := r.pool.QueryRow(ctx, q, tournamentID, orgID).Scan(
 		&t.ID, &t.OrganizationID, &t.Slug, &t.Title, &t.Description, &t.GameCode, &t.Status,
-		&t.CompetitionMode, &t.DraftMode, &t.FormatType, &t.RegistrationType, &t.EntryFeeAmount,
-		&t.EntryFeeCurrency, &t.PaymentInstructions, &t.MaxParticipants, &t.TeamSize,
+		&t.CompetitionMode, &t.DraftMode, &t.DraftScope, &t.FormatType, &t.RegistrationType, &t.EntryFeeAmount,
+		&t.EntryFeeCurrency, &t.PaymentInstructions, &t.MaxParticipants, &t.MaxTeams, &t.TeamSize, &rawRC,
 		&t.ConfirmedCount, &t.StartsAt, &t.RegistrationClosesAt, &t.CheckInStartsAt, &t.CheckInEndsAt,
 		&t.DraftStartsAt, &t.PrizePool, &t.RulesSummary,
 		&t.DiscordGuildID, &t.DiscordChannelID, &t.DiscordRoleID, &t.DiscordAnnounceEnabled,
 		&t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
 	)
+	t.RaceConditions = unmarshalRaceConditions(rawRC)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Tournament{}, ErrNotFound
@@ -332,8 +346,8 @@ func (r *Repository) listPublicTournaments(ctx context.Context, limit, offset in
 
 	const q = `
 SELECT t.id::text, o.name, t.slug, t.title, t.description, t.game_code, t.status,
-       t.competition_mode, t.draft_mode, t.format_type, t.registration_type,
-       t.entry_fee_amount, t.entry_fee_currency, t.max_participants, t.team_size,
+       t.competition_mode, t.draft_mode, t.draft_scope, t.format_type, t.registration_type,
+       t.entry_fee_amount, t.entry_fee_currency, t.max_participants, t.max_teams, t.team_size, t.race_conditions,
        (SELECT COUNT(*) FROM participants p WHERE p.tournament_id = t.id AND p.status NOT IN ('disqualified','withdrawn')) AS confirmed_count,
        t.starts_at, t.registration_closes_at, t.check_in_starts_at, t.check_in_ends_at,
        t.draft_starts_at, t.prize_pool, t.rules_summary
@@ -352,15 +366,17 @@ SELECT t.id::text, o.name, t.slug, t.title, t.description, t.game_code, t.status
 	list := make([]PublicTournament, 0, limit)
 	for rows.Next() {
 		var pt PublicTournament
+		var rawRC []byte
 		if err := rows.Scan(
 			&pt.ID, &pt.OrganizationName, &pt.Slug, &pt.Title, &pt.Description, &pt.GameCode,
-			&pt.Status, &pt.CompetitionMode, &pt.DraftMode, &pt.FormatType, &pt.RegistrationType,
-			&pt.EntryFeeAmount, &pt.EntryFeeCurrency, &pt.MaxParticipants, &pt.TeamSize,
+			&pt.Status, &pt.CompetitionMode, &pt.DraftMode, &pt.DraftScope, &pt.FormatType, &pt.RegistrationType,
+			&pt.EntryFeeAmount, &pt.EntryFeeCurrency, &pt.MaxParticipants, &pt.MaxTeams, &pt.TeamSize, &rawRC,
 			&pt.ConfirmedCount, &pt.StartsAt, &pt.RegistrationClosesAt, &pt.CheckInStartsAt,
 			&pt.CheckInEndsAt, &pt.DraftStartsAt, &pt.PrizePool, &pt.RulesSummary,
 		); err != nil {
 			return nil, 0, fmt.Errorf("scan public tournament: %w", err)
 		}
+		pt.RaceConditions = unmarshalRaceConditions(rawRC)
 		list = append(list, pt)
 	}
 	if err := rows.Err(); err != nil {
@@ -372,8 +388,8 @@ SELECT t.id::text, o.name, t.slug, t.title, t.description, t.game_code, t.status
 func (r *Repository) getPublicTournamentBySlug(ctx context.Context, slug string) (PublicTournament, []PublicParticipant, error) {
 	const q = `
 SELECT t.id::text, o.name, t.slug, t.title, t.description, t.game_code, t.status,
-       t.competition_mode, t.draft_mode, t.format_type, t.registration_type,
-       t.entry_fee_amount, t.entry_fee_currency, t.max_participants, t.team_size,
+       t.competition_mode, t.draft_mode, t.draft_scope, t.format_type, t.registration_type,
+       t.entry_fee_amount, t.entry_fee_currency, t.max_participants, t.max_teams, t.team_size, t.race_conditions,
        (SELECT COUNT(*) FROM participants p WHERE p.tournament_id = t.id AND p.status NOT IN ('disqualified','withdrawn')) AS confirmed_count,
        t.starts_at, t.registration_closes_at, t.check_in_starts_at, t.check_in_ends_at,
        t.draft_starts_at, t.prize_pool, t.rules_summary
@@ -383,13 +399,15 @@ SELECT t.id::text, o.name, t.slug, t.title, t.description, t.game_code, t.status
    AND t.status NOT IN ('draft', 'configured', 'archived')`
 
 	var pt PublicTournament
+	var rawRC []byte
 	err := r.pool.QueryRow(ctx, q, slug).Scan(
 		&pt.ID, &pt.OrganizationName, &pt.Slug, &pt.Title, &pt.Description, &pt.GameCode,
-		&pt.Status, &pt.CompetitionMode, &pt.DraftMode, &pt.FormatType, &pt.RegistrationType,
-		&pt.EntryFeeAmount, &pt.EntryFeeCurrency, &pt.MaxParticipants, &pt.TeamSize,
+		&pt.Status, &pt.CompetitionMode, &pt.DraftMode, &pt.DraftScope, &pt.FormatType, &pt.RegistrationType,
+		&pt.EntryFeeAmount, &pt.EntryFeeCurrency, &pt.MaxParticipants, &pt.MaxTeams, &pt.TeamSize, &rawRC,
 		&pt.ConfirmedCount, &pt.StartsAt, &pt.RegistrationClosesAt, &pt.CheckInStartsAt,
 		&pt.CheckInEndsAt, &pt.DraftStartsAt, &pt.PrizePool, &pt.RulesSummary,
 	)
+	pt.RaceConditions = unmarshalRaceConditions(rawRC)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PublicTournament{}, nil, ErrNotFound
@@ -868,14 +886,14 @@ func (r *Repository) confirmRegistration(
 	err = tx.QueryRow(
 		ctx,
 		`SELECT id::text, tournament_id::text, organization_id::text, user_id::text,
-		        entry_display_name, uma_id, team_name, status, rejection_reason, created_at, updated_at
+		        entry_display_name, uma_id, team_id::text, team_name, status, rejection_reason, created_at, updated_at
 		   FROM registrations
 		  WHERE id = $1 AND organization_id = $2 AND tournament_id = $3
 		  FOR UPDATE`,
 		registrationID, orgID, tournamentID,
 	).Scan(
 		&reg.ID, &reg.TournamentID, &reg.OrganizationID, &reg.UserID,
-		&reg.EntryDisplayName, &reg.UmaID, &reg.TeamName, &reg.Status, &reg.RejectionReason, &reg.CreatedAt, &reg.UpdatedAt,
+		&reg.EntryDisplayName, &reg.UmaID, &reg.TeamID, &reg.TeamName, &reg.Status, &reg.RejectionReason, &reg.CreatedAt, &reg.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -922,6 +940,21 @@ func (r *Repository) confirmRegistration(
 		return Registration{}, err
 	}
 	reg.Participant = &part
+
+	// In Team mode (Captain pays 1x per team), confirming the Captain's registration auto-confirms all teammates!
+	if compMode == "team" {
+		teamIDToSync := ""
+		if reg.TeamID != nil && *reg.TeamID != "" {
+			teamIDToSync = *reg.TeamID
+		} else if part.TeamID != nil && *part.TeamID != "" {
+			teamIDToSync = *part.TeamID
+		}
+		if teamIDToSync != "" {
+			if err := confirmTeamTeammatesTx(ctx, tx, orgID, tournamentID, teamIDToSync, reg.ID, actorUserID); err != nil {
+				return Registration{}, fmt.Errorf("auto-confirm teammates: %w", err)
+			}
+		}
+	}
 
 	_, _ = tx.Exec(
 		ctx,

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,7 +54,12 @@ func (r *Repository) getTournamentIDBySlug(ctx context.Context, slug string) (to
 }
 
 type StartDraftParams struct {
+	MatchID           string
+	DraftScope        string
 	FormatStyle       string
+	IncludeTrackDraft *bool
+	TrackBansPerTeam  int
+	TrackPool         []TrackCatalogItem
 	PreBansPerPlayer  int
 	PicksPerPlayer    int
 	PostBansPerPlayer int
@@ -61,9 +67,12 @@ type StartDraftParams struct {
 }
 
 type DraftPickInput struct {
+	DraftSessionID      string
+	MatchID             string
 	ParticipantID       string
 	TargetParticipantID string
 	ActionType          string
+	ItemCategory        string
 	PickedItem          string
 	UmapyoiCharaID      *int
 	UmaGameID           *int
@@ -71,6 +80,7 @@ type DraftPickInput struct {
 	UmaNameJP           string
 	UmaThumbImg         string
 	UmaColorMain        string
+	Metadata            map[string]any
 	Notes               string
 }
 
@@ -99,56 +109,150 @@ func (r *Repository) startDraftSession(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var draftMode, slug, tournTitle string
+	var draftMode, compMode, tournDraftScope, slug, tournTitle string
 	if err := tx.QueryRow(
 		ctx,
-		`SELECT draft_mode, slug, title FROM tournaments WHERE id = $1 AND organization_id = $2`,
+		`SELECT draft_mode, competition_mode, draft_scope, slug, title FROM tournaments WHERE id = $1 AND organization_id = $2`,
 		tournamentID, orgID,
-	).Scan(&draftMode, &slug, &tournTitle); err != nil {
+	).Scan(&draftMode, &compMode, &tournDraftScope, &slug, &tournTitle); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return DraftSession{}, ErrNotFound
 		}
 		return DraftSession{}, err
 	}
+	if compMode == "individual" {
+		return DraftSession{}, fmt.Errorf("%w: draft pick is disabled for individual tournaments; race track and conditions are configured by the organizer", ErrInvalidState)
+	}
 	if draftMode == "none" {
 		return DraftSession{}, fmt.Errorf("%w: draft mode is disabled on this tournament", ErrInvalidState)
 	}
 
-	// Snapshot active/checked-in/confirmed participants (including user_id!) as the deterministic turn order.
-	pRows, err := tx.Query(
-		ctx,
-		`SELECT id::text, user_id::text, display_name, uma_id
-		   FROM participants
-		  WHERE tournament_id = $1 AND status IN ('checked_in', 'confirmed', 'active')
-		  ORDER BY CASE WHEN status = 'checked_in' THEN 0 ELSE 1 END,
-		           seed_number ASC NULLS LAST, created_at ASC`,
-		tournamentID,
-	)
-	if err != nil {
-		return DraftSession{}, err
+	matchID := strings.TrimSpace(cfg.MatchID)
+	scope := strings.TrimSpace(cfg.DraftScope)
+	if matchID != "" {
+		scope = "per_match"
+	} else if scope == "" {
+		scope = tournDraftScope
 	}
+	if scope != "per_match" {
+		scope = "global"
+	}
+
 	turnOrder := make([]DraftTurnEntry, 0)
 	orderIDs := make([]string, 0)
-	for pRows.Next() {
-		var entry DraftTurnEntry
-		if err := pRows.Scan(&entry.ParticipantID, &entry.UserID, &entry.DisplayName, &entry.UmaID); err != nil {
-			pRows.Close()
+
+	if matchID != "" {
+		// Per-match draft: turn order is the 2 Team Captains assigned to this match.
+		mRows, err := tx.Query(
+			ctx,
+			`SELECT p.id::text, p.user_id::text, COALESCE(tm.id::text, ''), COALESCE(tm.name, p.display_name), p.display_name, p.uma_id
+			   FROM match_participants mp
+			   JOIN participants p ON p.id = mp.participant_id
+			   LEFT JOIN teams tm ON tm.id = p.team_id
+			  WHERE mp.match_id = $1
+			  ORDER BY mp.slot_number ASC`,
+			matchID,
+		)
+		if err != nil {
 			return DraftSession{}, err
 		}
-		turnOrder = append(turnOrder, entry)
-		orderIDs = append(orderIDs, entry.ParticipantID)
-	}
-	pRows.Close()
-	if err := pRows.Err(); err != nil {
-		return DraftSession{}, err
-	}
-	if len(turnOrder) < 2 {
-		return DraftSession{}, fmt.Errorf("%w: at least 2 confirmed participants are required to start draft", ErrInsufficientParticipants)
+		for mRows.Next() {
+			var entry DraftTurnEntry
+			if err := mRows.Scan(&entry.ParticipantID, &entry.UserID, &entry.TeamID, &entry.TeamName, &entry.DisplayName, &entry.UmaID); err != nil {
+				mRows.Close()
+				return DraftSession{}, err
+			}
+			if entry.TeamName != "" {
+				entry.DisplayName = entry.TeamName
+			}
+			turnOrder = append(turnOrder, entry)
+			orderIDs = append(orderIDs, entry.ParticipantID)
+		}
+		mRows.Close()
+		if err := mRows.Err(); err != nil {
+			return DraftSession{}, err
+		}
+		if len(turnOrder) < 2 {
+			return DraftSession{}, fmt.Errorf("%w: match must have 2 assigned teams to start a per-match draft", ErrInsufficientParticipants)
+		}
+	} else {
+		// Global team draft: 1 turn entry per active Team (operated by the Team Captain).
+		pRows, err := tx.Query(
+			ctx,
+			`SELECT p.id::text, p.user_id::text, tm.id::text, tm.name, p.uma_id
+			   FROM teams tm
+			   JOIN participants p ON p.team_id = tm.id AND p.user_id = tm.captain_user_id
+			  WHERE tm.tournament_id = $1
+			    AND tm.status NOT IN ('disbanded', 'disqualified')
+			    AND p.status IN ('checked_in', 'confirmed', 'active')
+			  ORDER BY p.seed_number ASC NULLS LAST, tm.created_at ASC`,
+			tournamentID,
+		)
+		if err != nil {
+			return DraftSession{}, err
+		}
+		for pRows.Next() {
+			var entry DraftTurnEntry
+			if err := pRows.Scan(&entry.ParticipantID, &entry.UserID, &entry.TeamID, &entry.TeamName, &entry.UmaID); err != nil {
+				pRows.Close()
+				return DraftSession{}, err
+			}
+			entry.DisplayName = entry.TeamName
+			turnOrder = append(turnOrder, entry)
+			orderIDs = append(orderIDs, entry.ParticipantID)
+		}
+		pRows.Close()
+		if err := pRows.Err(); err != nil {
+			return DraftSession{}, err
+		}
+		// Fallback to confirmed participants if teams weren't captain-linked yet (legacy data).
+		if len(turnOrder) < 2 {
+			fRows, err := tx.Query(
+				ctx,
+				`SELECT p.id::text, p.user_id::text, COALESCE(tm.id::text, ''), COALESCE(tm.name, ''), p.display_name, p.uma_id
+				   FROM participants p
+				   LEFT JOIN teams tm ON tm.id = p.team_id
+				  WHERE p.tournament_id = $1 AND p.status IN ('checked_in', 'confirmed', 'active')
+				  ORDER BY CASE WHEN p.status = 'checked_in' THEN 0 ELSE 1 END,
+				           p.seed_number ASC NULLS LAST, p.created_at ASC`,
+				tournamentID,
+			)
+			if err != nil {
+				return DraftSession{}, err
+			}
+			turnOrder = turnOrder[:0]
+			orderIDs = orderIDs[:0]
+			for fRows.Next() {
+				var entry DraftTurnEntry
+				if err := fRows.Scan(&entry.ParticipantID, &entry.UserID, &entry.TeamID, &entry.TeamName, &entry.DisplayName, &entry.UmaID); err != nil {
+					fRows.Close()
+					return DraftSession{}, err
+				}
+				turnOrder = append(turnOrder, entry)
+				orderIDs = append(orderIDs, entry.ParticipantID)
+			}
+			fRows.Close()
+		}
+		if len(turnOrder) < 2 {
+			return DraftSession{}, fmt.Errorf("%w: at least 2 confirmed teams are required to start draft", ErrInsufficientParticipants)
+		}
 	}
 
 	formatStyle := cfg.FormatStyle
 	if formatStyle != "standard" && formatStyle != "umadrafter" {
 		formatStyle = "umadrafter"
+	}
+	includeTrack := true
+	if cfg.IncludeTrackDraft != nil {
+		includeTrack = *cfg.IncludeTrackDraft
+	}
+	trackBans := cfg.TrackBansPerTeam
+	if trackBans < 0 || trackBans > 5 {
+		trackBans = 1
+	}
+	trackPool := cfg.TrackPool
+	if includeTrack && len(trackPool) == 0 {
+		trackPool = DefaultUmaMusumeTracks()
 	}
 	preBans := cfg.PreBansPerPlayer
 	picks := cfg.PicksPerPlayer
@@ -161,16 +265,20 @@ func (r *Repository) startDraftSession(
 		picks = 3
 	}
 	if formatStyle == "standard" {
+		includeTrack = false
+		trackBans = 0
 		preBans = 0
 		postBans = 0
 	}
 
-	initialPhase := "snake_pick"
-	if formatStyle == "umadrafter" && preBans > 0 {
-		initialPhase = "pre_ban"
-	}
+	initialTurn := ComputeTeamDraftTurn(orderIDs, includeTrack, trackBans, preBans, picks, postBans, 0)
+	initialPhase := initialTurn.Phase
 
 	turnOrderJSON, err := json.Marshal(turnOrder)
+	if err != nil {
+		return DraftSession{}, err
+	}
+	trackPoolJSON, err := json.Marshal(trackPool)
 	if err != nil {
 		return DraftSession{}, err
 	}
@@ -178,21 +286,27 @@ func (r *Repository) startDraftSession(
 	now := time.Now().UTC()
 	deadline := now.Add(time.Duration(turnSec) * time.Second)
 
-	var ds DraftSession
-	var rawOrder []byte
-	err = tx.QueryRow(
-		ctx,
-		`INSERT INTO draft_sessions (
-			tournament_id, organization_id, draft_mode, format_style, status,
-			current_phase, pre_bans_per_player, picks_per_player, post_bans_per_player,
+	var matchArg *string
+	if matchID != "" {
+		matchArg = &matchID
+	}
+
+	upsertSQL := `INSERT INTO draft_sessions (
+			tournament_id, organization_id, match_id, draft_scope, draft_mode, format_style, status,
+			current_phase, include_track_draft, track_bans_per_team, track_pool,
+			pre_bans_per_player, picks_per_player, post_bans_per_player,
 			turn_seconds, turn_started_at, turn_deadline_at, paused_remaining_seconds,
 			turn_order, created_by
-		) VALUES ($1, $2, $3, $4, 'in_progress', $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13)
-		 ON CONFLICT (tournament_id)
+		) VALUES ($1, $2, $3, $4, $5, $6, 'in_progress', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NULL, $17, $18)
+		 ON CONFLICT (tournament_id) WHERE match_id IS NULL
 		 DO UPDATE SET
+			draft_scope = EXCLUDED.draft_scope,
 			format_style = EXCLUDED.format_style,
 			status = 'in_progress',
 			current_phase = CASE WHEN draft_sessions.current_pick_no = 1 THEN EXCLUDED.current_phase ELSE draft_sessions.current_phase END,
+			include_track_draft = CASE WHEN draft_sessions.current_pick_no = 1 THEN EXCLUDED.include_track_draft ELSE draft_sessions.include_track_draft END,
+			track_bans_per_team = CASE WHEN draft_sessions.current_pick_no = 1 THEN EXCLUDED.track_bans_per_team ELSE draft_sessions.track_bans_per_team END,
+			track_pool = CASE WHEN draft_sessions.current_pick_no = 1 THEN EXCLUDED.track_pool ELSE draft_sessions.track_pool END,
 			pre_bans_per_player = CASE WHEN draft_sessions.current_pick_no = 1 THEN EXCLUDED.pre_bans_per_player ELSE draft_sessions.pre_bans_per_player END,
 			picks_per_player = CASE WHEN draft_sessions.current_pick_no = 1 THEN EXCLUDED.picks_per_player ELSE draft_sessions.picks_per_player END,
 			post_bans_per_player = CASE WHEN draft_sessions.current_pick_no = 1 THEN EXCLUDED.post_bans_per_player ELSE draft_sessions.post_bans_per_player END,
@@ -202,14 +316,26 @@ func (r *Repository) startDraftSession(
 			paused_remaining_seconds = NULL,
 			turn_order = CASE WHEN draft_sessions.current_pick_no = 1 THEN EXCLUDED.turn_order ELSE draft_sessions.turn_order END,
 			updated_at = NOW()
-		 RETURNING id::text, tournament_id::text, draft_mode, format_style, status, current_phase,
+		 RETURNING id::text, tournament_id::text, match_id::text, draft_scope, draft_mode, format_style, status, current_phase,
+		           include_track_draft, track_bans_per_team, track_pool, selected_track,
 		           pre_bans_per_player, picks_per_player, post_bans_per_player,
 		           turn_seconds, turn_started_at, turn_deadline_at, paused_remaining_seconds,
-		           turn_order, current_round, current_pick_no, created_at`,
-		tournamentID, orgID, draftMode, formatStyle, initialPhase, preBans, picks, postBans,
+		           turn_order, current_round, current_pick_no, created_at`
+	if matchArg != nil {
+		upsertSQL = strings.Replace(upsertSQL, "ON CONFLICT (tournament_id) WHERE match_id IS NULL", "ON CONFLICT (tournament_id, match_id) WHERE match_id IS NOT NULL", 1)
+	}
+
+	var ds DraftSession
+	var rawOrder, rawPool, rawSelTrack []byte
+	err = tx.QueryRow(
+		ctx, upsertSQL,
+		tournamentID, orgID, matchArg, scope, draftMode, formatStyle, initialPhase,
+		includeTrack, trackBans, trackPoolJSON,
+		preBans, picks, postBans,
 		turnSec, now, deadline, turnOrderJSON, actorUserID,
 	).Scan(
-		&ds.ID, &ds.TournamentID, &ds.DraftMode, &ds.FormatStyle, &ds.Status, &ds.CurrentPhase,
+		&ds.ID, &ds.TournamentID, &ds.MatchID, &ds.DraftScope, &ds.DraftMode, &ds.FormatStyle, &ds.Status, &ds.CurrentPhase,
+		&ds.IncludeTrackDraft, &ds.TrackBansPerTeam, &rawPool, &rawSelTrack,
 		&ds.PreBansPerPlayer, &ds.PicksPerPlayer, &ds.PostBansPerPlayer,
 		&ds.TurnSeconds, &ds.TurnStartedAt, &ds.TurnDeadlineAt, &ds.PausedRemainingSeconds,
 		&rawOrder, &ds.CurrentRound, &ds.CurrentPickNo, &ds.CreatedAt,
@@ -219,11 +345,18 @@ func (r *Repository) startDraftSession(
 	}
 	ds.ServerNow = now
 	_ = json.Unmarshal(rawOrder, &ds.TurnOrder)
+	_ = json.Unmarshal(rawPool, &ds.TrackPool)
+	if len(rawSelTrack) > 0 && string(rawSelTrack) != "null" {
+		var st DraftedTrackCondition
+		if json.Unmarshal(rawSelTrack, &st) == nil && st.TrackName != "" {
+			ds.SelectedTrack = &st
+		}
+	}
 	if ds.TurnOrder == nil {
 		ds.TurnOrder = []DraftTurnEntry{}
 	}
 	if ds.FormatStyle == "umadrafter" && len(orderIDs) > 0 {
-		turn := ComputeUmaDrafterTurn(orderIDs, ds.PreBansPerPlayer, ds.PicksPerPlayer, ds.PostBansPerPlayer, ds.CurrentPickNo-1)
+		turn := ComputeTeamDraftTurn(orderIDs, ds.IncludeTrackDraft, ds.TrackBansPerTeam, ds.PreBansPerPlayer, ds.PicksPerPlayer, ds.PostBansPerPlayer, ds.CurrentPickNo-1)
 		ds.CurrentTurn = &turn
 		// Notify all participants that Draft has started and highlight the first active turn.
 		for _, entry := range ds.TurnOrder {
@@ -286,18 +419,44 @@ func (r *Repository) recordDraftPick(
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var ds DraftSession
-	var rawOrder []byte
-	err = tx.QueryRow(
-		ctx,
-		`SELECT id::text, tournament_id::text, draft_mode, format_style, status, current_phase,
-		        pre_bans_per_player, picks_per_player, post_bans_per_player, turn_seconds, turn_order,
-		        current_round, current_pick_no
-		   FROM draft_sessions
-		  WHERE tournament_id = $1 AND organization_id = $2
-		  FOR UPDATE`,
-		tournamentID, orgID,
-	).Scan(
-		&ds.ID, &ds.TournamentID, &ds.DraftMode, &ds.FormatStyle, &ds.Status, &ds.CurrentPhase,
+	var rawOrder, rawPool, rawSelTrack []byte
+	var sessQuery string
+	var sessArgs []any
+	switch {
+	case strings.TrimSpace(in.DraftSessionID) != "":
+		sessQuery = `SELECT id::text, tournament_id::text, match_id::text, draft_scope, draft_mode, format_style, status, current_phase,
+		                    include_track_draft, track_bans_per_team, track_pool, selected_track,
+		                    pre_bans_per_player, picks_per_player, post_bans_per_player, turn_seconds, turn_order,
+		                    current_round, current_pick_no
+		               FROM draft_sessions
+		              WHERE id = $1 AND tournament_id = $2 AND organization_id = $3
+		              FOR UPDATE`
+		sessArgs = []any{strings.TrimSpace(in.DraftSessionID), tournamentID, orgID}
+	case strings.TrimSpace(in.MatchID) != "":
+		sessQuery = `SELECT id::text, tournament_id::text, match_id::text, draft_scope, draft_mode, format_style, status, current_phase,
+		                    include_track_draft, track_bans_per_team, track_pool, selected_track,
+		                    pre_bans_per_player, picks_per_player, post_bans_per_player, turn_seconds, turn_order,
+		                    current_round, current_pick_no
+		               FROM draft_sessions
+		              WHERE match_id = $1 AND tournament_id = $2 AND organization_id = $3
+		              FOR UPDATE`
+		sessArgs = []any{strings.TrimSpace(in.MatchID), tournamentID, orgID}
+	default:
+		sessQuery = `SELECT id::text, tournament_id::text, match_id::text, draft_scope, draft_mode, format_style, status, current_phase,
+		                    include_track_draft, track_bans_per_team, track_pool, selected_track,
+		                    pre_bans_per_player, picks_per_player, post_bans_per_player, turn_seconds, turn_order,
+		                    current_round, current_pick_no
+		               FROM draft_sessions
+		              WHERE tournament_id = $1 AND organization_id = $2
+		              ORDER BY CASE WHEN match_id IS NULL THEN 0 ELSE 1 END, created_at DESC
+		              LIMIT 1
+		              FOR UPDATE`
+		sessArgs = []any{tournamentID, orgID}
+	}
+
+	err = tx.QueryRow(ctx, sessQuery, sessArgs...).Scan(
+		&ds.ID, &ds.TournamentID, &ds.MatchID, &ds.DraftScope, &ds.DraftMode, &ds.FormatStyle, &ds.Status, &ds.CurrentPhase,
+		&ds.IncludeTrackDraft, &ds.TrackBansPerTeam, &rawPool, &rawSelTrack,
 		&ds.PreBansPerPlayer, &ds.PicksPerPlayer, &ds.PostBansPerPlayer, &ds.TurnSeconds, &rawOrder,
 		&ds.CurrentRound, &ds.CurrentPickNo,
 	)
@@ -311,6 +470,13 @@ func (r *Repository) recordDraftPick(
 		return DraftPick{}, fmt.Errorf("%w: draft session is %s", ErrInvalidState, ds.Status)
 	}
 	_ = json.Unmarshal(rawOrder, &ds.TurnOrder)
+	_ = json.Unmarshal(rawPool, &ds.TrackPool)
+	if len(rawSelTrack) > 0 && string(rawSelTrack) != "null" {
+		var st DraftedTrackCondition
+		if json.Unmarshal(rawSelTrack, &st) == nil {
+			ds.SelectedTrack = &st
+		}
+	}
 	orderIDs := make([]string, 0, len(ds.TurnOrder))
 	for _, entry := range ds.TurnOrder {
 		orderIDs = append(orderIDs, entry.ParticipantID)
@@ -326,7 +492,7 @@ func (r *Repository) recordDraftPick(
 	participantID := strings.TrimSpace(in.ParticipantID)
 
 	if ds.FormatStyle == "umadrafter" && len(orderIDs) > 0 {
-		turn := ComputeUmaDrafterTurn(orderIDs, ds.PreBansPerPlayer, ds.PicksPerPlayer, ds.PostBansPerPlayer, existingCount)
+		turn := ComputeTeamDraftTurn(orderIDs, ds.IncludeTrackDraft, ds.TrackBansPerTeam, ds.PreBansPerPlayer, ds.PicksPerPlayer, ds.PostBansPerPlayer, existingCount)
 		if turn.Completed {
 			return DraftPick{}, fmt.Errorf("%w: draft session already reached final turn", ErrInvalidState)
 		}
@@ -346,16 +512,29 @@ func (r *Repository) recordDraftPick(
 		}
 	}
 
-	if actionType != "pre_ban" && actionType != "pick" && actionType != "post_ban" {
+	switch actionType {
+	case "track_ban", "track_pick", "condition_pick", "pre_ban", "pick", "post_ban":
+	default:
 		actionType = "pick"
 	}
 
+	itemCategory := "uma"
+	if actionType == "track_ban" || actionType == "track_pick" {
+		itemCategory = "track"
+	} else if actionType == "condition_pick" {
+		itemCategory = "condition"
+	}
+
 	var partUserID, partName string
+	var partTeamID *string
 	if err := tx.QueryRow(
 		ctx,
-		`SELECT user_id::text, display_name FROM participants WHERE id = $1 AND tournament_id = $2`,
+		`SELECT p.user_id::text, COALESCE(tm.name, p.display_name), p.team_id::text
+		   FROM participants p
+		   LEFT JOIN teams tm ON tm.id = p.team_id
+		  WHERE p.id = $1 AND p.tournament_id = $2`,
 		participantID, tournamentID,
-	).Scan(&partUserID, &partName); err != nil {
+	).Scan(&partUserID, &partName, &partTeamID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return DraftPick{}, ErrNotFound
 		}
@@ -369,14 +548,95 @@ func (r *Repository) recordDraftPick(
 		return DraftPick{}, ErrForbidden
 	}
 
-	// Enforce UmaDrafter uniqueness rules across bans and picks.
+	// Enforce uniqueness rules across Track bans/picks and Uma bans/picks.
 	var targetPartArg *string
 	if strings.TrimSpace(in.TargetParticipantID) != "" {
 		tp := strings.TrimSpace(in.TargetParticipantID)
 		targetPartArg = &tp
 	}
 
-	if actionType == "pre_ban" || actionType == "pick" {
+	metaMap := in.Metadata
+	if metaMap == nil {
+		metaMap = map[string]any{}
+	}
+	var updatedSelectedTrack *DraftedTrackCondition = ds.SelectedTrack
+
+	if actionType == "track_ban" || actionType == "track_pick" {
+		var takenTracks int
+		if err := tx.QueryRow(
+			ctx,
+			`SELECT COUNT(*) FROM draft_picks
+			  WHERE draft_session_id = $1 AND action_type IN ('track_ban', 'track_pick')
+			    AND LOWER(picked_item) = LOWER($2)`,
+			ds.ID, in.PickedItem,
+		).Scan(&takenTracks); err != nil {
+			return DraftPick{}, err
+		}
+		if takenTracks > 0 {
+			return DraftPick{}, fmt.Errorf("%w: track is already banned or picked", ErrCharacterUnavailable)
+		}
+		pool := ds.TrackPool
+		if len(pool) == 0 {
+			pool = DefaultUmaMusumeTracks()
+		}
+		if matched := findTrackInPool(pool, in.PickedItem); matched != nil {
+			in.PickedItem = matched.Label
+			metaMap["track_id"] = matched.ID
+			metaMap["track_name"] = matched.TrackName
+			metaMap["distance_meters"] = matched.DistanceMeters
+			metaMap["distance_type"] = matched.DistanceType
+			metaMap["surface"] = matched.Surface
+			metaMap["direction"] = matched.Direction
+			if actionType == "track_pick" {
+				updatedSelectedTrack = &DraftedTrackCondition{
+					TrackID:         matched.ID,
+					TrackName:       matched.TrackName,
+					DistanceMeters:  matched.DistanceMeters,
+					DistanceType:    matched.DistanceType,
+					Surface:         matched.Surface,
+					Direction:       matched.Direction,
+					GroundCondition: "firm",
+					Weather:         "sunny",
+					Season:          "spring",
+				}
+			}
+		} else if actionType == "track_pick" {
+			updatedSelectedTrack = &DraftedTrackCondition{
+				TrackName:       in.PickedItem,
+				DistanceMeters:  2000,
+				Surface:         "turf",
+				Direction:       "right",
+				GroundCondition: "firm",
+				Weather:         "sunny",
+				Season:          "spring",
+			}
+		}
+	} else if actionType == "condition_pick" {
+		season := strings.ToLower(strings.TrimSpace(fmt.Sprint(metaMap["season"])))
+		weather := strings.ToLower(strings.TrimSpace(fmt.Sprint(metaMap["weather"])))
+		ground := strings.ToLower(strings.TrimSpace(fmt.Sprint(metaMap["ground_condition"])))
+		if season != "spring" && season != "summer" && season != "autumn" && season != "winter" {
+			season = "spring"
+		}
+		if weather != "sunny" && weather != "cloudy" && weather != "rainy" && weather != "snowy" {
+			weather = "sunny"
+		}
+		if ground != "firm" && ground != "good" && ground != "soft" && ground != "heavy" {
+			ground = "firm"
+		}
+		metaMap["season"] = season
+		metaMap["weather"] = weather
+		metaMap["ground_condition"] = ground
+		if strings.TrimSpace(in.PickedItem) == "" {
+			in.PickedItem = fmt.Sprintf("%s · %s · %s", strings.Title(season), strings.Title(weather), strings.Title(ground))
+		}
+		if updatedSelectedTrack == nil {
+			updatedSelectedTrack = &DraftedTrackCondition{TrackName: "Tokyo", DistanceMeters: 2000, Surface: "turf", Direction: "left"}
+		}
+		updatedSelectedTrack.Season = season
+		updatedSelectedTrack.Weather = weather
+		updatedSelectedTrack.GroundCondition = ground
+	} else if actionType == "pre_ban" || actionType == "pick" {
 		var takenCount int
 		if in.UmapyoiCharaID != nil && *in.UmapyoiCharaID > 0 {
 			if err := tx.QueryRow(
@@ -451,32 +711,35 @@ func (r *Repository) recordDraftPick(
 		}
 	}
 
+	metaJSON, _ := json.Marshal(metaMap)
 	var pick DraftPick
+	var rawMeta []byte
 	err = tx.QueryRow(
 		ctx,
 		`INSERT INTO draft_picks (
-			draft_session_id, tournament_id, pick_number, round_number, action_type,
-			participant_id, target_participant_id, picked_item,
+			draft_session_id, tournament_id, pick_number, round_number, action_type, item_category,
+			participant_id, team_id, target_participant_id, picked_item,
 			umapyoi_chara_id, uma_game_id, uma_name_en, uma_name_jp, uma_thumb_img, uma_color_main,
-			picked_by, notes
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-		 RETURNING id::text, draft_session_id::text, pick_number, round_number, action_type,
-		           participant_id::text, target_participant_id::text, picked_item,
+			metadata, picked_by, notes
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+		 RETURNING id::text, draft_session_id::text, pick_number, round_number, action_type, item_category,
+		           participant_id::text, team_id::text, target_participant_id::text, picked_item,
 		           umapyoi_chara_id, uma_game_id, uma_name_en, uma_name_jp, uma_thumb_img, uma_color_main,
-		           picked_by::text, notes, created_at`,
-		ds.ID, tournamentID, nextPickNo, roundNum, actionType,
-		participantID, targetPartArg, in.PickedItem,
+		           metadata, picked_by::text, notes, created_at`,
+		ds.ID, tournamentID, nextPickNo, roundNum, actionType, itemCategory,
+		participantID, partTeamID, targetPartArg, in.PickedItem,
 		in.UmapyoiCharaID, in.UmaGameID, in.UmaNameEN, in.UmaNameJP, in.UmaThumbImg, in.UmaColorMain,
-		actorUserID, in.Notes,
+		metaJSON, actorUserID, in.Notes,
 	).Scan(
-		&pick.ID, &pick.DraftSessionID, &pick.PickNumber, &pick.RoundNumber, &pick.ActionType,
-		&pick.ParticipantID, &pick.TargetParticipantID, &pick.PickedItem,
+		&pick.ID, &pick.DraftSessionID, &pick.PickNumber, &pick.RoundNumber, &pick.ActionType, &pick.ItemCategory,
+		&pick.ParticipantID, &pick.TeamID, &pick.TargetParticipantID, &pick.PickedItem,
 		&pick.UmapyoiCharaID, &pick.UmaGameID, &pick.UmaNameEN, &pick.UmaNameJP, &pick.UmaThumbImg, &pick.UmaColorMain,
-		&pick.PickedBy, &pick.Notes, &pick.CreatedAt,
+		&rawMeta, &pick.PickedBy, &pick.Notes, &pick.CreatedAt,
 	)
 	if err != nil {
 		return DraftPick{}, fmt.Errorf("insert draft pick: %w", err)
 	}
+	_ = json.Unmarshal(rawMeta, &pick.Metadata)
 	pick.ParticipantName = partName
 
 	nextPhase := ds.CurrentPhase
@@ -494,7 +757,7 @@ func (r *Repository) recordDraftPick(
 
 	var nextActiveUserID, nextActionLabel string
 	if ds.FormatStyle == "umadrafter" && len(orderIDs) > 0 {
-		nextTurn := ComputeUmaDrafterTurn(orderIDs, ds.PreBansPerPlayer, ds.PicksPerPlayer, ds.PostBansPerPlayer, existingCount+1)
+		nextTurn := ComputeTeamDraftTurn(orderIDs, ds.IncludeTrackDraft, ds.TrackBansPerTeam, ds.PreBansPerPlayer, ds.PicksPerPlayer, ds.PostBansPerPlayer, existingCount+1)
 		nextPhase = nextTurn.Phase
 		if nextTurn.Completed {
 			nextStatus = "completed"
@@ -512,6 +775,11 @@ func (r *Repository) recordDraftPick(
 		}
 	}
 
+	var selTrackArg []byte
+	if updatedSelectedTrack != nil {
+		selTrackArg, _ = json.Marshal(updatedSelectedTrack)
+	}
+
 	if _, err := tx.Exec(
 		ctx,
 		`UPDATE draft_sessions
@@ -521,12 +789,39 @@ func (r *Repository) recordDraftPick(
 		        status = $5,
 		        turn_started_at = $6,
 		        turn_deadline_at = $7,
+		        selected_track = COALESCE($8::jsonb, selected_track),
 		        paused_remaining_seconds = NULL,
 		        updated_at = NOW()
 		  WHERE id = $1`,
 		ds.ID, nextPickNo+1, nextRound, nextPhase, nextStatus, nextStartedAt, nextDeadlineAt,
+		nullableJSONBytes(selTrackArg),
 	); err != nil {
 		return DraftPick{}, err
+	}
+
+	// Sync drafted track & conditions directly onto the Match's Races when running Per-Match Draft!
+	if updatedSelectedTrack != nil && ds.MatchID != nil && *ds.MatchID != "" && (actionType == "track_pick" || actionType == "condition_pick") {
+		_, _ = tx.Exec(
+			ctx,
+			`UPDATE races
+			    SET track_name = $2,
+			        distance_meters = $3,
+			        surface = $4,
+			        direction = $5,
+			        ground_condition = $6,
+			        weather = $7,
+			        season = $8,
+			        updated_at = NOW()
+			  WHERE match_id = $1`,
+			*ds.MatchID,
+			defaultStr(updatedSelectedTrack.TrackName, "Tokyo"),
+			max(1000, updatedSelectedTrack.DistanceMeters),
+			defaultStr(updatedSelectedTrack.Surface, "turf"),
+			defaultStr(updatedSelectedTrack.Direction, "right"),
+			defaultStr(updatedSelectedTrack.GroundCondition, "firm"),
+			defaultStr(updatedSelectedTrack.Weather, "sunny"),
+			defaultStr(updatedSelectedTrack.Season, "spring"),
+		)
 	}
 
 	if nextActiveUserID != "" {
@@ -745,42 +1040,99 @@ func (r *Repository) generateSingleElimination(
 		return Stage{}, err
 	}
 
-	// Gather checked-in or confirmed participants ordered by seed/created_at.
-	rows, err := tx.Query(
+	// Read tournament mode and organizer-configured Individual race conditions.
+	var compMode string
+	var rawRaceCond []byte
+	if err := tx.QueryRow(
 		ctx,
-		`SELECT id::text, display_name
-		   FROM participants
-		  WHERE tournament_id = $1
-		    AND status IN ('checked_in', 'confirmed', 'active')
-		  ORDER BY CASE WHEN status = 'checked_in' THEN 0 ELSE 1 END,
-		           seed_number ASC NULLS LAST, created_at ASC`,
-		tournamentID,
-	)
-	if err != nil {
+		`SELECT competition_mode, race_conditions FROM tournaments WHERE id = $1 AND organization_id = $2`,
+		tournamentID, orgID,
+	).Scan(&compMode, &rawRaceCond); err != nil {
 		return Stage{}, err
 	}
+	type raceCondJSON struct {
+		TrackName       string `json:"track_name"`
+		DistanceMeters  int    `json:"distance_meters"`
+		Surface         string `json:"surface"`
+		Direction       string `json:"direction"`
+		GroundCondition string `json:"ground_condition"`
+		Weather         string `json:"weather"`
+		Season          string `json:"season"`
+	}
+	var tournRC struct {
+		Default *raceCondJSON           `json:"default"`
+		Rounds  map[string]raceCondJSON `json:"rounds"`
+	}
+	_ = json.Unmarshal(rawRaceCond, &tournRC)
+
 	type entrant struct {
 		id   string
 		name string
 	}
 	var entrants []entrant
-	for rows.Next() {
-		var e entrant
-		if err := rows.Scan(&e.id, &e.name); err != nil {
-			rows.Close()
+	if compMode == "team" {
+		// In Team mode (max 6 teams), bracket slots represent Teams (backed by each Team Captain's participant_id).
+		tRows, err := tx.Query(
+			ctx,
+			`SELECT p.id::text, tm.name
+			   FROM teams tm
+			   JOIN participants p ON p.team_id = tm.id AND p.user_id = tm.captain_user_id
+			  WHERE tm.tournament_id = $1
+			    AND tm.status NOT IN ('disbanded', 'disqualified')
+			    AND p.status IN ('checked_in', 'confirmed', 'active')
+			  ORDER BY p.seed_number ASC NULLS LAST, tm.created_at ASC`,
+			tournamentID,
+		)
+		if err != nil {
 			return Stage{}, err
 		}
-		entrants = append(entrants, e)
+		for tRows.Next() {
+			var e entrant
+			if err := tRows.Scan(&e.id, &e.name); err != nil {
+				tRows.Close()
+				return Stage{}, err
+			}
+			entrants = append(entrants, e)
+		}
+		tRows.Close()
+		if err := tRows.Err(); err != nil {
+			return Stage{}, err
+		}
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return Stage{}, err
+
+	if len(entrants) == 0 {
+		// Individual mode (up to 64 players) or legacy fallback.
+		rows, err := tx.Query(
+			ctx,
+			`SELECT id::text, display_name
+			   FROM participants
+			  WHERE tournament_id = $1
+			    AND status IN ('checked_in', 'confirmed', 'active')
+			  ORDER BY CASE WHEN status = 'checked_in' THEN 0 ELSE 1 END,
+			           seed_number ASC NULLS LAST, created_at ASC`,
+			tournamentID,
+		)
+		if err != nil {
+			return Stage{}, err
+		}
+		for rows.Next() {
+			var e entrant
+			if err := rows.Scan(&e.id, &e.name); err != nil {
+				rows.Close()
+				return Stage{}, err
+			}
+			entrants = append(entrants, e)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return Stage{}, err
+		}
 	}
 	if len(entrants) < 2 {
 		return Stage{}, ErrInsufficientParticipants
 	}
 
-	// Assign sequential seeds to participants.
+	// Assign sequential seeds to entrants.
 	for i, e := range entrants {
 		if _, err := tx.Exec(
 			ctx,
@@ -802,18 +1154,56 @@ func (r *Repository) generateSingleElimination(
 		return Stage{}, fmt.Errorf("insert stage: %w", err)
 	}
 
-	// Compute power-of-2 bracket size (2, 4, 8, 16, ...).
+	// Compute power-of-2 bracket size (2, 4, 8, 16, 32, 64).
 	bracketSize := 2
 	for bracketSize < len(entrants) {
 		bracketSize *= 2
 	}
 	totalRounds := int(math.Log2(float64(bracketSize)))
 
+	resolveRoundRaceCond := func(round int) (track string, dist int, surface, dir, ground, weather, season string) {
+		track, dist, surface, dir, ground, weather, season = "Tokyo", 2400, "turf", "left", "firm", "sunny", "spring"
+		var chosen *raceCondJSON
+		if tournRC.Rounds != nil {
+			if rCfg, ok := tournRC.Rounds[strconv.Itoa(round)]; ok && rCfg.TrackName != "" {
+				chosen = &rCfg
+			}
+		}
+		if chosen == nil && tournRC.Default != nil && tournRC.Default.TrackName != "" {
+			chosen = tournRC.Default
+		}
+		if chosen != nil {
+			if chosen.TrackName != "" {
+				track = chosen.TrackName
+			}
+			if chosen.DistanceMeters >= 1000 && chosen.DistanceMeters <= 4000 {
+				dist = chosen.DistanceMeters
+			}
+			if chosen.Surface == "turf" || chosen.Surface == "dirt" {
+				surface = chosen.Surface
+			}
+			if chosen.Direction == "right" || chosen.Direction == "left" || chosen.Direction == "straight" {
+				dir = chosen.Direction
+			}
+			if chosen.GroundCondition == "firm" || chosen.GroundCondition == "good" || chosen.GroundCondition == "soft" || chosen.GroundCondition == "heavy" {
+				ground = chosen.GroundCondition
+			}
+			if chosen.Weather == "sunny" || chosen.Weather == "cloudy" || chosen.Weather == "rainy" || chosen.Weather == "snowy" {
+				weather = chosen.Weather
+			}
+			if chosen.Season == "spring" || chosen.Season == "summer" || chosen.Season == "autumn" || chosen.Season == "winter" {
+				season = chosen.Season
+			}
+		}
+		return
+	}
+
 	// Create matches from final round down to round 1 so next_match_id links are wired cleanly.
 	roundMatchIDs := make([][]string, totalRounds+1)
 	for round := totalRounds; round >= 1; round-- {
 		matchCount := bracketSize / (1 << round)
 		roundMatchIDs[round] = make([]string, matchCount)
+		track, dist, surface, dir, ground, weather, season := resolveRoundRaceCond(round)
 		for mIdx := 0; mIdx < matchCount; mIdx++ {
 			var nextID *string
 			if round < totalRounds {
@@ -825,6 +1215,8 @@ func (r *Repository) generateSingleElimination(
 				title = "Grand Final"
 			} else if round == totalRounds-1 && totalRounds >= 2 {
 				title = fmt.Sprintf("Semifinal %d", mIdx+1)
+			} else if round == totalRounds-2 && totalRounds >= 3 {
+				title = fmt.Sprintf("Quarterfinal %d", mIdx+1)
 			}
 
 			var matchID string
@@ -839,14 +1231,14 @@ func (r *Repository) generateSingleElimination(
 			}
 			roundMatchIDs[round][mIdx] = matchID
 
-			// Create initial required races (1..racesPerMatch) per match.
+			// Create initial required races (1..racesPerMatch) per match with organizer preset conditions.
 			for rNum := 1; rNum <= racesPerMatch; rNum++ {
 				raceTitle := fmt.Sprintf("%s — Race %d", title, rNum)
 				if _, err := tx.Exec(
 					ctx,
-					`INSERT INTO races (match_id, tournament_id, organization_id, race_number, title)
-					 VALUES ($1, $2, $3, $4, $5)`,
-					matchID, tournamentID, orgID, rNum, raceTitle,
+					`INSERT INTO races (match_id, tournament_id, organization_id, race_number, title, track_name, distance_meters, surface, direction, ground_condition, weather, season)
+					 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+					matchID, tournamentID, orgID, rNum, raceTitle, track, dist, surface, dir, ground, weather, season,
 				); err != nil {
 					return Stage{}, fmt.Errorf("insert initial race: %w", err)
 				}
@@ -854,17 +1246,22 @@ func (r *Repository) generateSingleElimination(
 		}
 	}
 
-	// Populate Round 1 slots and auto-advance byes when a match has only 1 entrant.
+	// Populate Round 1 using standard symmetric tournament seeding so top seeds receive automatic BYEs
+	// and Seed 1 / Seed 2 sit on opposite sides (Left vs Right) meeting only in the Grand Final.
+	seedOrder := StandardSeedOrder(bracketSize)
 	round1Matches := roundMatchIDs[1]
 	for mIdx, matchID := range round1Matches {
-		idxA := mIdx * 2
-		idxB := mIdx*2 + 1
+		seedA := seedOrder[mIdx*2] - 1
+		seedB := seedOrder[mIdx*2+1] - 1
 		var pA, pB *entrant
-		if idxA < len(entrants) {
-			pA = &entrants[idxA]
+		if seedA < len(entrants) {
+			pA = &entrants[seedA]
 		}
-		if idxB < len(entrants) {
-			pB = &entrants[idxB]
+		if seedB < len(entrants) {
+			pB = &entrants[seedB]
+		}
+		if pA == nil && pB != nil {
+			pA, pB = pB, nil
 		}
 		if pA != nil {
 			if _, err := tx.Exec(
@@ -1729,64 +2126,95 @@ func (r *Repository) getCompetitionSnapshot(ctx context.Context, tournamentID st
 		TeamStandings:       []Standing{},
 	}
 
-	// Draft session + picks
-	var ds DraftSession
-	var rawOrder []byte
-	err := r.pool.QueryRow(
+	// Draft sessions (global + per-match) and picks
+	dsRows, err := r.pool.Query(
 		ctx,
-		`SELECT id::text, tournament_id::text, draft_mode, format_style, status, current_phase,
+		`SELECT id::text, tournament_id::text, match_id::text, draft_scope, draft_mode, format_style, status, current_phase,
+		        include_track_draft, track_bans_per_team, track_pool, selected_track,
 		        pre_bans_per_player, picks_per_player, post_bans_per_player,
 		        turn_seconds, turn_started_at, turn_deadline_at, paused_remaining_seconds,
 		        turn_order, current_round, current_pick_no, created_at
-		   FROM draft_sessions WHERE tournament_id = $1`,
+		   FROM draft_sessions
+		  WHERE tournament_id = $1
+		  ORDER BY CASE WHEN match_id IS NULL THEN 0 ELSE 1 END, created_at ASC`,
 		tournamentID,
-	).Scan(
-		&ds.ID, &ds.TournamentID, &ds.DraftMode, &ds.FormatStyle, &ds.Status, &ds.CurrentPhase,
-		&ds.PreBansPerPlayer, &ds.PicksPerPlayer, &ds.PostBansPerPlayer,
-		&ds.TurnSeconds, &ds.TurnStartedAt, &ds.TurnDeadlineAt, &ds.PausedRemainingSeconds,
-		&rawOrder, &ds.CurrentRound, &ds.CurrentPickNo, &ds.CreatedAt,
 	)
 	if err == nil {
-		ds.ServerNow = time.Now().UTC()
-		_ = json.Unmarshal(rawOrder, &ds.TurnOrder)
-		if ds.TurnOrder == nil {
-			ds.TurnOrder = []DraftTurnEntry{}
+		now := time.Now().UTC()
+		for dsRows.Next() {
+			var ds DraftSession
+			var rawOrder, rawPool, rawSelTrack []byte
+			if scanErr := dsRows.Scan(
+				&ds.ID, &ds.TournamentID, &ds.MatchID, &ds.DraftScope, &ds.DraftMode, &ds.FormatStyle, &ds.Status, &ds.CurrentPhase,
+				&ds.IncludeTrackDraft, &ds.TrackBansPerTeam, &rawPool, &rawSelTrack,
+				&ds.PreBansPerPlayer, &ds.PicksPerPlayer, &ds.PostBansPerPlayer,
+				&ds.TurnSeconds, &ds.TurnStartedAt, &ds.TurnDeadlineAt, &ds.PausedRemainingSeconds,
+				&rawOrder, &ds.CurrentRound, &ds.CurrentPickNo, &ds.CreatedAt,
+			); scanErr == nil {
+				ds.ServerNow = now
+				_ = json.Unmarshal(rawOrder, &ds.TurnOrder)
+				_ = json.Unmarshal(rawPool, &ds.TrackPool)
+				if len(rawSelTrack) > 0 && string(rawSelTrack) != "null" {
+					var st DraftedTrackCondition
+					if json.Unmarshal(rawSelTrack, &st) == nil && st.TrackName != "" {
+						ds.SelectedTrack = &st
+					}
+				}
+				if ds.TurnOrder == nil {
+					ds.TurnOrder = []DraftTurnEntry{}
+				}
+				snap.DraftSessions = append(snap.DraftSessions, ds)
+			}
 		}
+		dsRows.Close()
+
 		pRows, err := r.pool.Query(
 			ctx,
-			`SELECT dp.id::text, dp.draft_session_id::text, dp.pick_number, dp.round_number, dp.action_type,
-			        dp.participant_id::text, p.display_name, dp.target_participant_id::text, dp.picked_item,
+			`SELECT dp.id::text, dp.draft_session_id::text, dp.pick_number, dp.round_number, dp.action_type, dp.item_category,
+			        dp.participant_id::text, dp.team_id::text, COALESCE(tm.name, p.display_name), dp.target_participant_id::text, dp.picked_item,
 			        dp.umapyoi_chara_id, dp.uma_game_id, dp.uma_name_en, dp.uma_name_jp, dp.uma_thumb_img, dp.uma_color_main,
-			        dp.picked_by::text, dp.notes, dp.created_at
+			        dp.metadata, dp.picked_by::text, dp.notes, dp.created_at
 			   FROM draft_picks dp
 			   JOIN participants p ON p.id = dp.participant_id
+			   LEFT JOIN teams tm ON tm.id = COALESCE(dp.team_id, p.team_id)
 			  WHERE dp.tournament_id = $1
 			  ORDER BY dp.pick_number ASC`,
 			tournamentID,
 		)
+		pickCounts := make(map[string]int)
 		if err == nil {
 			for pRows.Next() {
 				var dp DraftPick
+				var rawMeta []byte
 				if scanErr := pRows.Scan(
-					&dp.ID, &dp.DraftSessionID, &dp.PickNumber, &dp.RoundNumber, &dp.ActionType,
-					&dp.ParticipantID, &dp.ParticipantName, &dp.TargetParticipantID, &dp.PickedItem,
+					&dp.ID, &dp.DraftSessionID, &dp.PickNumber, &dp.RoundNumber, &dp.ActionType, &dp.ItemCategory,
+					&dp.ParticipantID, &dp.TeamID, &dp.ParticipantName, &dp.TargetParticipantID, &dp.PickedItem,
 					&dp.UmapyoiCharaID, &dp.UmaGameID, &dp.UmaNameEN, &dp.UmaNameJP, &dp.UmaThumbImg, &dp.UmaColorMain,
-					&dp.PickedBy, &dp.Notes, &dp.CreatedAt,
+					&rawMeta, &dp.PickedBy, &dp.Notes, &dp.CreatedAt,
 				); scanErr == nil {
+					_ = json.Unmarshal(rawMeta, &dp.Metadata)
 					snap.DraftPicks = append(snap.DraftPicks, dp)
+					pickCounts[dp.DraftSessionID]++
 				}
 			}
 			pRows.Close()
 		}
-		if ds.FormatStyle == "umadrafter" && len(ds.TurnOrder) > 0 {
-			orderIDs := make([]string, 0, len(ds.TurnOrder))
-			for _, entry := range ds.TurnOrder {
-				orderIDs = append(orderIDs, entry.ParticipantID)
+
+		for i := range snap.DraftSessions {
+			ds := &snap.DraftSessions[i]
+			if ds.FormatStyle == "umadrafter" && len(ds.TurnOrder) > 0 {
+				orderIDs := make([]string, 0, len(ds.TurnOrder))
+				for _, entry := range ds.TurnOrder {
+					orderIDs = append(orderIDs, entry.ParticipantID)
+				}
+				turn := ComputeTeamDraftTurn(orderIDs, ds.IncludeTrackDraft, ds.TrackBansPerTeam, ds.PreBansPerPlayer, ds.PicksPerPlayer, ds.PostBansPerPlayer, pickCounts[ds.ID])
+				ds.CurrentTurn = &turn
 			}
-			turn := ComputeUmaDrafterTurn(orderIDs, ds.PreBansPerPlayer, ds.PicksPerPlayer, ds.PostBansPerPlayer, len(snap.DraftPicks))
-			ds.CurrentTurn = &turn
 		}
-		snap.DraftSession = &ds
+		if len(snap.DraftSessions) > 0 {
+			primary := snap.DraftSessions[0]
+			snap.DraftSession = &primary
+		}
 	}
 
 	// Stages
@@ -1834,13 +2262,16 @@ func (r *Repository) getCompetitionSnapshot(ctx context.Context, tournamentID st
 	}
 	mRows.Close()
 
-	// Match participants
+	// Match participants (includes seed_number and team_name for symmetric bracket rendering)
 	mpRows, err := r.pool.Query(
 		ctx,
-		`SELECT mp.match_id::text, mp.participant_id::text, p.display_name, mp.slot_number
+		`SELECT mp.match_id::text, mp.participant_id::text,
+		        COALESCE(NULLIF(tm.name, ''), p.display_name),
+		        COALESCE(tm.name, ''), p.seed_number, mp.slot_number
 		   FROM match_participants mp
 		   JOIN matches m ON m.id = mp.match_id
 		   JOIN participants p ON p.id = mp.participant_id
+		   LEFT JOIN teams tm ON tm.id = p.team_id
 		  WHERE m.tournament_id = $1
 		  ORDER BY mp.slot_number ASC`,
 		tournamentID,
@@ -1849,7 +2280,7 @@ func (r *Repository) getCompetitionSnapshot(ctx context.Context, tournamentID st
 		for mpRows.Next() {
 			var mid string
 			var mp MatchParticipant
-			if err := mpRows.Scan(&mid, &mp.ParticipantID, &mp.DisplayName, &mp.SlotNumber); err == nil {
+			if err := mpRows.Scan(&mid, &mp.ParticipantID, &mp.DisplayName, &mp.TeamName, &mp.SeedNumber, &mp.SlotNumber); err == nil {
 				if idx, ok := matchIdx[mid]; ok {
 					snap.Matches[idx].Participants = append(snap.Matches[idx].Participants, mp)
 				}
@@ -1861,14 +2292,15 @@ func (r *Repository) getCompetitionSnapshot(ctx context.Context, tournamentID st
 	// Races
 	rRows, err := r.pool.Query(
 		ctx,
-		`SELECT id::text, match_id::text, race_number, title, track_name, distance_meters, surface, weather, season, status
+		`SELECT id::text, match_id::text, race_number, title, track_name, distance_meters,
+		        surface, direction, ground_condition, weather, season, status
 		   FROM races WHERE tournament_id = $1 ORDER BY race_number ASC`,
 		tournamentID,
 	)
 	if err == nil {
 		for rRows.Next() {
 			var rc Race
-			if err := rRows.Scan(&rc.ID, &rc.MatchID, &rc.RaceNumber, &rc.Title, &rc.TrackName, &rc.DistanceMeters, &rc.Surface, &rc.Weather, &rc.Season, &rc.Status); err == nil {
+			if err := rRows.Scan(&rc.ID, &rc.MatchID, &rc.RaceNumber, &rc.Title, &rc.TrackName, &rc.DistanceMeters, &rc.Surface, &rc.Direction, &rc.GroundCondition, &rc.Weather, &rc.Season, &rc.Status); err == nil {
 				if idx, ok := matchIdx[rc.MatchID]; ok {
 					snap.Matches[idx].Races = append(snap.Matches[idx].Races, rc)
 				}

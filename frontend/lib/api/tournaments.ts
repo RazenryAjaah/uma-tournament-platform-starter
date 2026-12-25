@@ -32,6 +32,69 @@ export type PaymentStatus =
   | "rejected"
   | "refunded";
 
+export interface RaceConditionPreset {
+  track_name: string;
+  distance_meters: number;
+  distance_type?: string;
+  surface: "turf" | "dirt" | string;
+  direction: "right" | "left" | "straight" | string;
+  ground_condition: "firm" | "good" | "soft" | "heavy" | string;
+  weather: "sunny" | "cloudy" | "rainy" | "snowy" | string;
+  season: "spring" | "summer" | "autumn" | "winter" | string;
+  notes?: string;
+}
+
+export interface TournamentRaceConditions {
+  default?: RaceConditionPreset;
+  rounds?: Record<string, RaceConditionPreset>;
+}
+
+export interface TeamMemberDetail {
+  user_id: string;
+  username: string;
+  display_name: string;
+  uma_id?: string;
+  discord_username?: string;
+  member_role: "captain" | "member" | string;
+  registration_status?: string;
+  participant_status?: string;
+  joined_at: string;
+}
+
+export interface TeamDetail {
+  id: string;
+  tournament_id: string;
+  name: string;
+  tag?: string;
+  status: string;
+  captain_user_id: string;
+  captain_name: string;
+  invite_code?: string;
+  member_count: number;
+  max_size: number;
+  registration_status?: string;
+  payment_status?: string;
+  members: TeamMemberDetail[];
+  created_at: string;
+}
+
+export interface TeamInvitation {
+  id: string;
+  team_id: string;
+  team_name: string;
+  tournament_id: string;
+  tournament_title?: string;
+  tournament_slug?: string;
+  invited_by_user_id: string;
+  invited_by_name: string;
+  invited_user_id: string;
+  invited_username: string;
+  invited_display_name: string;
+  status: string;
+  created_at: string;
+  responded_at?: string;
+}
+
 export interface Tournament {
   id: string;
   organization_id: string;
@@ -42,6 +105,7 @@ export interface Tournament {
   status: TournamentStatus;
   competition_mode: "individual" | "team";
   draft_mode: "none" | "organizer_draft" | "player_draft";
+  draft_scope?: "per_match" | "global";
   format_type:
     | "single_elimination"
     | "double_elimination"
@@ -53,7 +117,9 @@ export interface Tournament {
   entry_fee_currency: string;
   payment_instructions: string;
   max_participants: number;
+  max_teams?: number;
   team_size: number;
+  race_conditions?: TournamentRaceConditions;
   confirmed_count: number;
   starts_at?: string;
   registration_closes_at?: string;
@@ -81,12 +147,15 @@ export interface PublicTournament {
   status: TournamentStatus;
   competition_mode: "individual" | "team";
   draft_mode: "none" | "organizer_draft" | "player_draft";
+  draft_scope?: "per_match" | "global";
   format_type: string;
   registration_type: "free" | "paid";
   entry_fee_amount: number;
   entry_fee_currency: string;
   max_participants: number;
+  max_teams?: number;
   team_size: number;
+  race_conditions?: TournamentRaceConditions;
   confirmed_count: number;
   starts_at?: string;
   registration_closes_at?: string;
@@ -247,13 +316,16 @@ export async function createOrgTournament(
     description: string;
     competition_mode: "individual" | "team";
     draft_mode: "none" | "organizer_draft" | "player_draft";
+    draft_scope?: "per_match" | "global";
     format_type: string;
     registration_type: "free" | "paid";
     entry_fee_amount: number;
     entry_fee_currency: string;
     payment_instructions: string;
     max_participants: number;
+    max_teams?: number;
     team_size: number;
+    race_conditions?: TournamentRaceConditions;
   },
 ): Promise<Tournament> {
   const res = await apiFetch<ApiSuccessEnvelope<Tournament>>(
@@ -316,8 +388,95 @@ export function getExportPlayersCSVUrl(orgId: string, tournamentId: string): str
   return `${resolveApiBaseUrl()}/api/v1/organizations/${orgId}/tournaments/${tournamentId}/players/export?format=csv`;
 }
 
+export function getExportPlayersXLSXUrl(orgId: string, tournamentId: string): string {
+  return `${resolveApiBaseUrl()}/api/v1/organizations/${orgId}/tournaments/${tournamentId}/players/export?format=xlsx`;
+}
+
 export function getExportPaymentsCSVUrl(orgId: string, tournamentId: string): string {
   return `${resolveApiBaseUrl()}/api/v1/organizations/${orgId}/tournaments/${tournamentId}/payments/export`;
+}
+
+export function getExportPaymentsXLSXUrl(orgId: string, tournamentId: string): string {
+  return `${resolveApiBaseUrl()}/api/v1/organizations/${orgId}/tournaments/${tournamentId}/payments/export?format=xlsx`;
+}
+
+export async function listTournamentTeamDetails(tournamentId: string): Promise<TeamDetail[]> {
+  const res = await apiFetch<ApiSuccessEnvelope<TeamDetail[]>>(
+    `/api/v1/tournaments/${tournamentId}/teams`,
+  );
+  return res.data.data;
+}
+
+export async function createCaptainTeam(
+  tournamentId: string,
+  input: { team_name: string; team_tag?: string; entry_display_name: string; uma_id?: string },
+): Promise<{ team: TeamDetail; registration: RegistrationRecord }> {
+  const res = await apiFetch<
+    ApiSuccessEnvelope<{ team: TeamDetail; registration: RegistrationRecord }>
+  >(`/api/v1/tournaments/${tournamentId}/teams`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return res.data.data;
+}
+
+export async function joinTeamByInviteCode(
+  tournamentId: string,
+  input: { invite_code: string; entry_display_name: string; uma_id?: string },
+): Promise<{ team: TeamDetail; registration: RegistrationRecord }> {
+  const res = await apiFetch<
+    ApiSuccessEnvelope<{ team: TeamDetail; registration: RegistrationRecord }>
+  >(`/api/v1/tournaments/${tournamentId}/teams/join`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return res.data.data;
+}
+
+export async function inviteUserToTeam(
+  tournamentId: string,
+  teamId: string,
+  identifier: string,
+): Promise<TeamInvitation> {
+  const res = await apiFetch<ApiSuccessEnvelope<TeamInvitation>>(
+    `/api/v1/tournaments/${tournamentId}/teams/${teamId}/invite`,
+    {
+      method: "POST",
+      body: JSON.stringify({ identifier }),
+    },
+  );
+  return res.data.data;
+}
+
+export async function listMyTeamInvitations(): Promise<TeamInvitation[]> {
+  const res = await apiFetch<ApiSuccessEnvelope<TeamInvitation[]>>(
+    "/api/v1/me/team-invitations",
+  );
+  return res.data.data;
+}
+
+export async function respondTeamInvitation(
+  invitationId: string,
+  input: { decision: "accept" | "decline"; entry_display_name?: string; uma_id?: string },
+): Promise<{ status: string; team?: TeamDetail; registration?: RegistrationRecord }> {
+  const res = await apiFetch<
+    ApiSuccessEnvelope<{ status: string; team?: TeamDetail; registration?: RegistrationRecord }>
+  >(`/api/v1/team-invitations/${invitationId}/respond`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return res.data.data;
+}
+
+export async function removeTeamMember(
+  tournamentId: string,
+  teamId: string,
+  memberUserId: string,
+): Promise<void> {
+  await apiFetch(
+    `/api/v1/tournaments/${tournamentId}/teams/${teamId}/members/${memberUserId}`,
+    { method: "DELETE" },
+  );
 }
 
 export async function resolveMyTournamentAccess(
@@ -469,13 +628,16 @@ export async function updateOrgTournament(
     description: string;
     competition_mode: "individual" | "team";
     draft_mode: "none" | "organizer_draft" | "player_draft";
+    draft_scope?: "per_match" | "global";
     format_type: string;
     registration_type: "free" | "paid";
     entry_fee_amount: number;
     entry_fee_currency: string;
     payment_instructions: string;
     max_participants: number;
+    max_teams?: number;
     team_size: number;
+    race_conditions?: TournamentRaceConditions;
   },
 ): Promise<Tournament> {
   const res = await apiFetch<ApiSuccessEnvelope<Tournament>>(

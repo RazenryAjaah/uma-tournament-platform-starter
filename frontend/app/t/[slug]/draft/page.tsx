@@ -1,14 +1,15 @@
 "use client";
 
 import Link from "next/link";
-import { useParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useParams, useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { AlertCircleIcon, ArrowLeftIcon, RadioIcon } from "lucide-react";
 
 import { UmaDrafterBoard } from "@/components/draft/UmaDrafterBoard";
 import { AppShell } from "@/components/layout/AppShell";
 import { useAuth } from "@/components/providers/AuthProvider";
 import { useToast } from "@/components/providers/ToastProvider";
+import { RaceConditionBanner } from "@/components/tournament/RaceConditionBanner";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,9 +28,11 @@ import {
   type TournamentAccess,
 } from "@/lib/api/tournaments";
 
-export default function LiveDraftRoomPage() {
+function LiveDraftRoomContent() {
   const params = useParams<{ slug: string }>();
+  const searchParams = useSearchParams();
   const slug = params?.slug ?? "";
+  const initialMatchId = searchParams.get("match") ?? "";
   const { principal } = useAuth();
   const { pushToast } = useToast();
 
@@ -104,10 +107,10 @@ export default function LiveDraftRoomPage() {
       breadcrumbs={[
         { label: "Tournaments", href: "/" },
         { label: tournament?.title ?? slug, href: `/t/${slug}` },
-        { label: "UmaDrafter Room" },
+        { label: "Team Draft Room" },
       ]}
       title={tournament ? `${tournament.title} — Draft Room` : "Live Draft Room"}
-      subtitle="Official UmaDrafter Ban & Pick powered by Umapyoi Umamusume character data with live turn timer."
+      subtitle="Team Draft Pick resmi: Track & Kondisi Race → Pre-Ban Uma → Snake Pick Uma dengan timer sinkron."
       headerActions={
         tournament ? (
           <>
@@ -120,7 +123,7 @@ export default function LiveDraftRoomPage() {
               render={<Link href={`/t/${tournament.slug}`} />}
             >
               <ArrowLeftIcon data-icon="inline-start" aria-hidden="true" />
-              Tournament Page
+              Halaman Turnamen
             </Button>
             <Button
               variant="outline"
@@ -149,13 +152,29 @@ export default function LiveDraftRoomPage() {
           <AlertTitle>Draft Room Unavailable</AlertTitle>
           <AlertDescription>{error || "Tournament not found."}</AlertDescription>
         </Alert>
+      ) : tournament.competition_mode === "individual" ? (
+        <div className="flex flex-col gap-4">
+          <Alert>
+            <AlertCircleIcon aria-hidden="true" />
+            <AlertTitle>Turnamen Individual Tidak Menggunakan Draft Pick</AlertTitle>
+            <AlertDescription>
+              Pada mode Individual, detail Track dan Kondisi Race sudah ditetapkan langsung oleh
+              panitia di bawah ini.
+            </AlertDescription>
+          </Alert>
+          <RaceConditionBanner raceConditions={tournament.race_conditions} />
+        </div>
       ) : (
         <UmaDrafterBoard
           tournamentId={tournament.id}
           tournamentSlug={tournament.slug}
           orgId={access?.organization_id}
           draftMode={tournament.draft_mode}
+          draftScope={tournament.draft_scope}
           draftSession={comp?.draft_session}
+          draftSessions={comp?.draft_sessions ?? []}
+          matches={comp?.matches ?? []}
+          initialMatchId={initialMatchId}
           draftPicks={comp?.draft_picks ?? []}
           myParticipantId={myParticipantId}
           myUserId={principal?.user.id}
@@ -164,5 +183,13 @@ export default function LiveDraftRoomPage() {
         />
       )}
     </AppShell>
+  );
+}
+
+export default function LiveDraftRoomPage() {
+  return (
+    <Suspense fallback={<div className="min-h-dvh bg-background" />}>
+      <LiveDraftRoomContent />
+    </Suspense>
   );
 }

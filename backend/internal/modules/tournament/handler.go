@@ -44,6 +44,13 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	// Player self-service routes.
 	mux.Handle("POST /api/v1/tournaments/{tournamentId}/registrations", authMW(http.HandlerFunc(h.handleRegisterPlayer)))
 	mux.Handle("GET /api/v1/tournaments/{tournamentId}/access", authMW(http.HandlerFunc(h.handleResolveMyAccess)))
+	mux.HandleFunc("GET /api/v1/tournaments/{tournamentId}/teams", h.handleListTournamentTeamsPublicOrAuth)
+	mux.Handle("POST /api/v1/tournaments/{tournamentId}/teams", authMW(http.HandlerFunc(h.handleCreateCaptainTeam)))
+	mux.Handle("POST /api/v1/tournaments/{tournamentId}/teams/join", authMW(http.HandlerFunc(h.handleJoinTeamByInviteCode)))
+	mux.Handle("POST /api/v1/tournaments/{tournamentId}/teams/{teamId}/invite", authMW(http.HandlerFunc(h.handleInviteUserToTeam)))
+	mux.Handle("DELETE /api/v1/tournaments/{tournamentId}/teams/{teamId}/members/{memberUserId}", authMW(http.HandlerFunc(h.handleRemoveTeamMember)))
+	mux.Handle("GET /api/v1/me/team-invitations", authMW(http.HandlerFunc(h.handleListMyTeamInvitations)))
+	mux.Handle("POST /api/v1/team-invitations/{invitationId}/respond", authMW(http.HandlerFunc(h.handleRespondTeamInvitation)))
 	mux.Handle("GET /api/v1/me/registrations", authMW(http.HandlerFunc(h.handleListMyRegistrations)))
 	mux.Handle("POST /api/v1/registrations/{registrationId}/payment-proof", authMW(http.HandlerFunc(h.handleSubmitPaymentProof)))
 	mux.Handle("POST /api/v1/registrations/{registrationId}/withdraw", authMW(http.HandlerFunc(h.handleWithdrawRegistration)))
@@ -81,25 +88,28 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 }
 
 type createTournamentRequest struct {
-	Slug                 string     `json:"slug"`
-	Title                string     `json:"title"`
-	Description          string     `json:"description"`
-	CompetitionMode      string     `json:"competition_mode"`
-	DraftMode            string     `json:"draft_mode"`
-	FormatType           string     `json:"format_type"`
-	RegistrationType     string     `json:"registration_type"`
-	EntryFeeAmount       int64      `json:"entry_fee_amount"`
-	EntryFeeCurrency     string     `json:"entry_fee_currency"`
-	PaymentInstructions  string     `json:"payment_instructions"`
-	MaxParticipants      int        `json:"max_participants"`
-	TeamSize             int        `json:"team_size"`
-	StartsAt             *time.Time `json:"starts_at"`
-	RegistrationClosesAt *time.Time `json:"registration_closes_at"`
-	CheckInStartsAt      *time.Time `json:"check_in_starts_at"`
-	CheckInEndsAt        *time.Time `json:"check_in_ends_at"`
-	DraftStartsAt        *time.Time `json:"draft_starts_at"`
-	PrizePool            string     `json:"prize_pool"`
-	RulesSummary         string     `json:"rules_summary"`
+	Slug                 string                    `json:"slug"`
+	Title                string                    `json:"title"`
+	Description          string                    `json:"description"`
+	CompetitionMode      string                    `json:"competition_mode"`
+	DraftMode            string                    `json:"draft_mode"`
+	DraftScope           string                    `json:"draft_scope"`
+	FormatType           string                    `json:"format_type"`
+	RegistrationType     string                    `json:"registration_type"`
+	EntryFeeAmount       int64                     `json:"entry_fee_amount"`
+	EntryFeeCurrency     string                    `json:"entry_fee_currency"`
+	PaymentInstructions  string                    `json:"payment_instructions"`
+	MaxParticipants      int                       `json:"max_participants"`
+	MaxTeams             int                       `json:"max_teams"`
+	TeamSize             int                       `json:"team_size"`
+	RaceConditions       *TournamentRaceConditions `json:"race_conditions"`
+	StartsAt             *time.Time                `json:"starts_at"`
+	RegistrationClosesAt *time.Time                `json:"registration_closes_at"`
+	CheckInStartsAt      *time.Time                `json:"check_in_starts_at"`
+	CheckInEndsAt        *time.Time                `json:"check_in_ends_at"`
+	DraftStartsAt        *time.Time                `json:"draft_starts_at"`
+	PrizePool            string                    `json:"prize_pool"`
+	RulesSummary         string                    `json:"rules_summary"`
 }
 
 func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
@@ -120,13 +130,16 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 		Description:          req.Description,
 		CompetitionMode:      req.CompetitionMode,
 		DraftMode:            req.DraftMode,
+		DraftScope:           req.DraftScope,
 		FormatType:           req.FormatType,
 		RegistrationType:     req.RegistrationType,
 		EntryFeeAmount:       req.EntryFeeAmount,
 		EntryFeeCurrency:     req.EntryFeeCurrency,
 		PaymentInstructions:  req.PaymentInstructions,
 		MaxParticipants:      req.MaxParticipants,
+		MaxTeams:             req.MaxTeams,
 		TeamSize:             req.TeamSize,
+		RaceConditions:       req.RaceConditions,
 		StartsAt:             req.StartsAt,
 		RegistrationClosesAt: req.RegistrationClosesAt,
 		CheckInStartsAt:      req.CheckInStartsAt,
@@ -369,6 +382,18 @@ func (h *Handler) handleExportPayments(w http.ResponseWriter, r *http.Request) {
 		httpserver.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
 		return
 	}
+	if strings.EqualFold(r.URL.Query().Get("format"), "xlsx") {
+		slug, raw, err := h.service.ExportPaymentsXLSX(r.Context(), actor, r.PathValue("orgId"), r.PathValue("tournamentId"))
+		if err != nil {
+			h.writeError(w, r, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="finance-%s.xlsx"`, slug))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+		return
+	}
 	list, err := h.service.ListPayments(r.Context(), actor, r.PathValue("orgId"), r.PathValue("tournamentId"))
 	if err != nil {
 		h.writeError(w, r, err)
@@ -421,6 +446,18 @@ func (h *Handler) handleExportPlayers(w http.ResponseWriter, r *http.Request) {
 	actor, ok := identity.PrincipalFromContext(r.Context())
 	if !ok {
 		httpserver.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	if strings.EqualFold(r.URL.Query().Get("format"), "xlsx") {
+		slug, raw, err := h.service.ExportPlayersXLSX(r.Context(), actor, r.PathValue("orgId"), r.PathValue("tournamentId"))
+		if err != nil {
+			h.writeError(w, r, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="players-%s.xlsx"`, slug))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
 		return
 	}
 	slug, rows, err := h.service.ExportPlayers(r.Context(), actor, r.PathValue("orgId"), r.PathValue("tournamentId"))
@@ -669,13 +706,16 @@ func (h *Handler) handleUpdateTournament(w http.ResponseWriter, r *http.Request)
 		Description:          req.Description,
 		CompetitionMode:      req.CompetitionMode,
 		DraftMode:            req.DraftMode,
+		DraftScope:           req.DraftScope,
 		FormatType:           req.FormatType,
 		RegistrationType:     req.RegistrationType,
 		EntryFeeAmount:       req.EntryFeeAmount,
 		EntryFeeCurrency:     req.EntryFeeCurrency,
 		PaymentInstructions:  req.PaymentInstructions,
 		MaxParticipants:      req.MaxParticipants,
+		MaxTeams:             req.MaxTeams,
 		TeamSize:             req.TeamSize,
+		RaceConditions:       req.RaceConditions,
 		StartsAt:             req.StartsAt,
 		RegistrationClosesAt: req.RegistrationClosesAt,
 		CheckInStartsAt:      req.CheckInStartsAt,
@@ -1036,12 +1076,182 @@ func (h *Handler) handleUpdateDiscordConfig(w http.ResponseWriter, r *http.Reque
 	httpserver.WriteData(w, r, http.StatusOK, t)
 }
 
+func (h *Handler) handleListTournamentTeamsPublicOrAuth(w http.ResponseWriter, r *http.Request) {
+	var viewer *identity.Principal
+	if tok := identity.ExtractSessionToken(r); tok != "" {
+		if p, err := h.auth.Authenticate(r.Context(), tok); err == nil {
+			viewer = &p
+		}
+	}
+	teams, err := h.service.ListTournamentTeamDetails(r.Context(), viewer, r.PathValue("tournamentId"))
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	httpserver.WriteData(w, r, http.StatusOK, teams)
+}
+
+type createCaptainTeamRequest struct {
+	TeamName         string `json:"team_name"`
+	TeamTag          string `json:"team_tag"`
+	EntryDisplayName string `json:"entry_display_name"`
+	UmaID            string `json:"uma_id"`
+}
+
+func (h *Handler) handleCreateCaptainTeam(w http.ResponseWriter, r *http.Request) {
+	actor, ok := identity.PrincipalFromContext(r.Context())
+	if !ok {
+		httpserver.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	var req createCaptainTeamRequest
+	if err := httpserver.DecodeJSON(w, r, &req, 16<<10); err != nil {
+		httpserver.WriteError(w, r, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return
+	}
+	team, reg, err := h.service.CreateCaptainTeam(
+		r.Context(), actor, r.PathValue("tournamentId"),
+		req.TeamName, req.TeamTag, req.EntryDisplayName, req.UmaID,
+		httpserver.RequestIDFromContext(r.Context()), clientIP(r),
+	)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	httpserver.WriteData(w, r, http.StatusCreated, map[string]any{
+		"team":         team,
+		"registration": reg,
+	})
+}
+
+type joinTeamByInviteRequest struct {
+	InviteCode       string `json:"invite_code"`
+	EntryDisplayName string `json:"entry_display_name"`
+	UmaID            string `json:"uma_id"`
+}
+
+func (h *Handler) handleJoinTeamByInviteCode(w http.ResponseWriter, r *http.Request) {
+	actor, ok := identity.PrincipalFromContext(r.Context())
+	if !ok {
+		httpserver.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	var req joinTeamByInviteRequest
+	if err := httpserver.DecodeJSON(w, r, &req, 16<<10); err != nil {
+		httpserver.WriteError(w, r, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return
+	}
+	team, reg, err := h.service.JoinTeamByInviteCode(
+		r.Context(), actor, r.PathValue("tournamentId"),
+		req.InviteCode, req.EntryDisplayName, req.UmaID,
+		httpserver.RequestIDFromContext(r.Context()), clientIP(r),
+	)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	httpserver.WriteData(w, r, http.StatusCreated, map[string]any{
+		"team":         team,
+		"registration": reg,
+	})
+}
+
+type inviteUserToTeamRequest struct {
+	Identifier string `json:"identifier"`
+}
+
+func (h *Handler) handleInviteUserToTeam(w http.ResponseWriter, r *http.Request) {
+	actor, ok := identity.PrincipalFromContext(r.Context())
+	if !ok {
+		httpserver.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	var req inviteUserToTeamRequest
+	if err := httpserver.DecodeJSON(w, r, &req, 16<<10); err != nil {
+		httpserver.WriteError(w, r, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return
+	}
+	inv, err := h.service.InviteUserToTeam(
+		r.Context(), actor, r.PathValue("tournamentId"), r.PathValue("teamId"),
+		req.Identifier, httpserver.RequestIDFromContext(r.Context()), clientIP(r),
+	)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	httpserver.WriteData(w, r, http.StatusCreated, inv)
+}
+
+func (h *Handler) handleListMyTeamInvitations(w http.ResponseWriter, r *http.Request) {
+	actor, ok := identity.PrincipalFromContext(r.Context())
+	if !ok {
+		httpserver.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	list, err := h.service.ListMyTeamInvitations(r.Context(), actor)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	httpserver.WriteData(w, r, http.StatusOK, list)
+}
+
+type respondTeamInvitationRequest struct {
+	Decision         string `json:"decision"`
+	EntryDisplayName string `json:"entry_display_name"`
+	UmaID            string `json:"uma_id"`
+}
+
+func (h *Handler) handleRespondTeamInvitation(w http.ResponseWriter, r *http.Request) {
+	actor, ok := identity.PrincipalFromContext(r.Context())
+	if !ok {
+		httpserver.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	var req respondTeamInvitationRequest
+	if err := httpserver.DecodeJSON(w, r, &req, 16<<10); err != nil {
+		httpserver.WriteError(w, r, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return
+	}
+	team, reg, err := h.service.RespondTeamInvitation(
+		r.Context(), actor, r.PathValue("invitationId"),
+		req.Decision, req.EntryDisplayName, req.UmaID,
+		httpserver.RequestIDFromContext(r.Context()), clientIP(r),
+	)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	httpserver.WriteData(w, r, http.StatusOK, map[string]any{
+		"status":       req.Decision,
+		"team":         team,
+		"registration": reg,
+	})
+}
+
+func (h *Handler) handleRemoveTeamMember(w http.ResponseWriter, r *http.Request) {
+	actor, ok := identity.PrincipalFromContext(r.Context())
+	if !ok {
+		httpserver.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	if err := h.service.RemoveTeamMember(
+		r.Context(), actor,
+		r.PathValue("tournamentId"), r.PathValue("teamId"), r.PathValue("memberUserId"),
+		httpserver.RequestIDFromContext(r.Context()), clientIP(r),
+	); err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	httpserver.WriteData(w, r, http.StatusOK, map[string]string{"status": "removed"})
+}
+
 func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var valErr *ValidationError
 	switch {
 	case errors.As(err, &valErr):
 		httpserver.WriteValidationError(w, r, valErr.Fields)
-	case errors.Is(err, ErrForbidden):
+	case errors.Is(err, ErrForbidden), errors.Is(err, ErrNotTeamCaptain):
 		httpserver.WriteError(w, r, http.StatusForbidden, "forbidden", err.Error())
 	case errors.Is(err, ErrNotFound), errors.Is(err, ErrTargetUserNotFound):
 		httpserver.WriteError(w, r, http.StatusNotFound, "not_found", err.Error())
@@ -1053,7 +1263,8 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, err error) 
 		errors.Is(err, ErrPaymentNotApproved),
 		errors.Is(err, ErrCheckInNotOpen),
 		errors.Is(err, ErrTournamentRoleAssigned),
-		errors.Is(err, ErrTeamFull):
+		errors.Is(err, ErrTeamFull),
+		errors.Is(err, ErrTeamInviteInvalid):
 		httpserver.WriteError(w, r, http.StatusConflict, "conflict", err.Error())
 	default:
 		h.logger.Error("tournament operation failed",

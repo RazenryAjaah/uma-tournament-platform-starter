@@ -35,7 +35,8 @@ func NewHandler(service *Service, auth *identity.Service, hub *realtime.Hub, log
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	authMW := identity.RequireAuth(h.auth)
 
-	// Public competition snapshot & live read-only WebSocket (zero private data!).
+	// Public competition snapshot, track catalog & live read-only WebSocket (zero private data!).
+	mux.HandleFunc("GET /api/v1/public/umamusume/tracks", h.handlePublicTrackCatalog)
 	mux.HandleFunc("GET /api/v1/public/tournaments/{slug}/competition", h.handlePublicSnapshot)
 	mux.HandleFunc("GET /ws/v1/public/tournaments/{slug}", h.handlePublicWS)
 
@@ -64,6 +65,10 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/organizations/{orgId}/tournaments/{tournamentId}/results/{resultId}/correct", authMW(http.HandlerFunc(h.handleCorrectResult)))
 	mux.Handle("PUT /api/v1/organizations/{orgId}/tournaments/{tournamentId}/scoring", authMW(http.HandlerFunc(h.handleUpsertScoring)))
 	mux.Handle("POST /api/v1/organizations/{orgId}/tournaments/{tournamentId}/standings/resolve-tie", authMW(http.HandlerFunc(h.handleResolveTie)))
+}
+
+func (h *Handler) handlePublicTrackCatalog(w http.ResponseWriter, r *http.Request) {
+	httpserver.WriteData(w, r, http.StatusOK, DefaultUmaMusumeTracks())
 }
 
 func (h *Handler) handlePublicSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -95,11 +100,16 @@ func (h *Handler) handleOrgSnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 type startDraftRequest struct {
-	FormatStyle       string `json:"format_style"`
-	PreBansPerPlayer  *int   `json:"pre_bans_per_player"`
-	PicksPerPlayer    *int   `json:"picks_per_player"`
-	PostBansPerPlayer *int   `json:"post_bans_per_player"`
-	TurnSeconds       *int   `json:"turn_seconds"`
+	MatchID           string             `json:"match_id"`
+	DraftScope        string             `json:"draft_scope"`
+	FormatStyle       string             `json:"format_style"`
+	IncludeTrackDraft *bool              `json:"include_track_draft"`
+	TrackBansPerTeam  *int               `json:"track_bans_per_team"`
+	TrackPool         []TrackCatalogItem `json:"track_pool"`
+	PreBansPerPlayer  *int               `json:"pre_bans_per_player"`
+	PicksPerPlayer    *int               `json:"picks_per_player"`
+	PostBansPerPlayer *int               `json:"post_bans_per_player"`
+	TurnSeconds       *int               `json:"turn_seconds"`
 }
 
 func (h *Handler) handleStartDraft(w http.ResponseWriter, r *http.Request) {
@@ -110,17 +120,25 @@ func (h *Handler) handleStartDraft(w http.ResponseWriter, r *http.Request) {
 	}
 	var req startDraftRequest
 	if r.ContentLength > 0 {
-		if err := httpserver.DecodeJSON(w, r, &req, 16<<10); err != nil {
+		if err := httpserver.DecodeJSON(w, r, &req, 64<<10); err != nil {
 			httpserver.WriteError(w, r, http.StatusBadRequest, "bad_request", "invalid JSON request body")
 			return
 		}
 	}
 	cfg := StartDraftParams{
+		MatchID:           req.MatchID,
+		DraftScope:        req.DraftScope,
 		FormatStyle:       req.FormatStyle,
+		IncludeTrackDraft: req.IncludeTrackDraft,
+		TrackBansPerTeam:  1,
+		TrackPool:         req.TrackPool,
 		PreBansPerPlayer:  1,
 		PicksPerPlayer:    3,
 		PostBansPerPlayer: 1,
 		TurnSeconds:       60,
+	}
+	if req.TrackBansPerTeam != nil {
+		cfg.TrackBansPerTeam = *req.TrackBansPerTeam
 	}
 	if req.PreBansPerPlayer != nil {
 		cfg.PreBansPerPlayer = *req.PreBansPerPlayer
@@ -144,17 +162,21 @@ func (h *Handler) handleStartDraft(w http.ResponseWriter, r *http.Request) {
 }
 
 type draftPickRequest struct {
-	ParticipantID       string `json:"participant_id"`
-	TargetParticipantID string `json:"target_participant_id"`
-	ActionType          string `json:"action_type"`
-	PickedItem          string `json:"picked_item"`
-	UmapyoiCharaID      *int   `json:"umapyoi_chara_id"`
-	UmaGameID           *int   `json:"uma_game_id"`
-	UmaNameEN           string `json:"uma_name_en"`
-	UmaNameJP           string `json:"uma_name_jp"`
-	UmaThumbImg         string `json:"uma_thumb_img"`
-	UmaColorMain        string `json:"uma_color_main"`
-	Notes               string `json:"notes"`
+	DraftSessionID      string         `json:"draft_session_id"`
+	MatchID             string         `json:"match_id"`
+	ParticipantID       string         `json:"participant_id"`
+	TargetParticipantID string         `json:"target_participant_id"`
+	ActionType          string         `json:"action_type"`
+	ItemCategory        string         `json:"item_category"`
+	PickedItem          string         `json:"picked_item"`
+	UmapyoiCharaID      *int           `json:"umapyoi_chara_id"`
+	UmaGameID           *int           `json:"uma_game_id"`
+	UmaNameEN           string         `json:"uma_name_en"`
+	UmaNameJP           string         `json:"uma_name_jp"`
+	UmaThumbImg         string         `json:"uma_thumb_img"`
+	UmaColorMain        string         `json:"uma_color_main"`
+	Metadata            map[string]any `json:"metadata"`
+	Notes               string         `json:"notes"`
 }
 
 func (h *Handler) handleRecordDraftPick(w http.ResponseWriter, r *http.Request) {
@@ -171,9 +193,12 @@ func (h *Handler) handleRecordDraftPick(w http.ResponseWriter, r *http.Request) 
 	pick, err := h.service.RecordDraftPick(
 		r.Context(), actor, r.PathValue("orgId"), r.PathValue("tournamentId"),
 		DraftPickInput{
+			DraftSessionID:      req.DraftSessionID,
+			MatchID:             req.MatchID,
 			ParticipantID:       req.ParticipantID,
 			TargetParticipantID: req.TargetParticipantID,
 			ActionType:          req.ActionType,
+			ItemCategory:        req.ItemCategory,
 			PickedItem:          req.PickedItem,
 			UmapyoiCharaID:      req.UmapyoiCharaID,
 			UmaGameID:           req.UmaGameID,
@@ -181,6 +206,7 @@ func (h *Handler) handleRecordDraftPick(w http.ResponseWriter, r *http.Request) 
 			UmaNameJP:           req.UmaNameJP,
 			UmaThumbImg:         req.UmaThumbImg,
 			UmaColorMain:        req.UmaColorMain,
+			Metadata:            req.Metadata,
 			Notes:               req.Notes,
 		},
 		httpserver.RequestIDFromContext(r.Context()), clientIP(r),
@@ -206,9 +232,12 @@ func (h *Handler) handleTournamentDraftAction(w http.ResponseWriter, r *http.Req
 	pick, err := h.service.RecordTournamentDraftAction(
 		r.Context(), actor, r.PathValue("tournamentId"),
 		DraftPickInput{
+			DraftSessionID:      req.DraftSessionID,
+			MatchID:             req.MatchID,
 			ParticipantID:       req.ParticipantID,
 			TargetParticipantID: req.TargetParticipantID,
 			ActionType:          req.ActionType,
+			ItemCategory:        req.ItemCategory,
 			PickedItem:          req.PickedItem,
 			UmapyoiCharaID:      req.UmapyoiCharaID,
 			UmaGameID:           req.UmaGameID,
@@ -216,6 +245,7 @@ func (h *Handler) handleTournamentDraftAction(w http.ResponseWriter, r *http.Req
 			UmaNameJP:           req.UmaNameJP,
 			UmaThumbImg:         req.UmaThumbImg,
 			UmaColorMain:        req.UmaColorMain,
+			Metadata:            req.Metadata,
 			Notes:               req.Notes,
 		},
 		httpserver.RequestIDFromContext(r.Context()), clientIP(r),

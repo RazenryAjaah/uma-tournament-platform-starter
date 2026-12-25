@@ -1,8 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useParams, useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import {
   AlertCircleIcon,
@@ -19,10 +19,13 @@ import {
 } from "lucide-react";
 
 import { CountdownBadge } from "@/components/common/CountdownBadge";
+import { SymmetricBracket } from "@/components/competition/SymmetricBracket";
 import { UmaDrafterBoard } from "@/components/draft/UmaDrafterBoard";
 import { AppShell } from "@/components/layout/AppShell";
 import { useAuth } from "@/components/providers/AuthProvider";
 import { useToast } from "@/components/providers/ToastProvider";
+import { RaceConditionBanner } from "@/components/tournament/RaceConditionBanner";
+import { TeamRegistrationCard } from "@/components/tournament/TeamRegistrationCard";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -70,21 +73,26 @@ import {
 } from "@/lib/api/notifications";
 import {
   getPublicTournamentBySlug,
+  listTournamentTeamDetails,
   registerForTournament,
   resolveMyTournamentAccess,
   type PublicParticipant,
   type PublicTournament,
+  type TeamDetail,
   type TournamentAccess,
 } from "@/lib/api/tournaments";
 
-export default function PublicTournamentPage() {
+function PublicTournamentPageContent() {
   const params = useParams<{ slug: string }>();
+  const searchParams = useSearchParams();
   const slug = params?.slug ?? "";
+  const initialInviteCode = searchParams.get("invite") ?? "";
   const { principal } = useAuth();
   const { pushToast } = useToast();
 
   const [tournament, setTournament] = useState<PublicTournament | null>(null);
   const [participants, setParticipants] = useState<PublicParticipant[]>([]);
+  const [teams, setTeams] = useState<TeamDetail[]>([]);
   const [comp, setComp] = useState<CompetitionSnapshot | null>(null);
   const [announcements, setAnnouncements] = useState<TournamentAnnouncement[]>([]);
   const [access, setAccess] = useState<TournamentAccess | null>(null);
@@ -118,6 +126,14 @@ export default function PublicTournamentPage() {
       setParticipants(pubData.participants);
       setComp(compData);
       setAnnouncements(annData);
+      if (pubData.tournament.competition_mode === "team" && pubData.tournament.id) {
+        const tmList = await listTournamentTeamDetails(pubData.tournament.id).catch(
+          () => [] as TeamDetail[],
+        );
+        setTeams(tmList);
+      } else {
+        setTeams([]);
+      }
       if (principal && pubData.tournament.id) {
         const acc = await resolveMyTournamentAccess(pubData.tournament.id).catch(() => null);
         setAccess(acc);
@@ -218,7 +234,7 @@ export default function PublicTournamentPage() {
                 Live
               </Badge>
             ) : null}
-            {tournament.draft_mode !== "none" ? (
+            {tournament.competition_mode === "team" && tournament.draft_mode !== "none" ? (
               <Button
                 variant="outline"
                 size="sm"
@@ -330,9 +346,9 @@ export default function PublicTournamentPage() {
             <TabsTrigger value="standings">
               Live Standings ({comp?.individual_standings.length ?? 0})
             </TabsTrigger>
-            {tournament.draft_mode !== "none" ? (
+            {tournament.competition_mode === "team" && tournament.draft_mode !== "none" ? (
               <TabsTrigger value="draft">
-                UmaDrafter ({comp?.draft_picks.length ?? 0})
+                Team Draft ({comp?.draft_picks.length ?? 0})
               </TabsTrigger>
             ) : null}
             <TabsTrigger value="announcements">
@@ -341,7 +357,20 @@ export default function PublicTournamentPage() {
           </TabsList>
 
           <TabsContent value="overview" className="mt-4">
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1fr_360px]">
+            <div className="flex flex-col gap-6">
+              {tournament.competition_mode === "individual" ? (
+                <RaceConditionBanner raceConditions={tournament.race_conditions} />
+              ) : (
+                <TeamRegistrationCard
+                  tournament={tournament}
+                  teams={teams}
+                  principal={principal}
+                  initialInviteCode={initialInviteCode}
+                  onUpdated={loadTournament}
+                />
+              )}
+
+              <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1fr_360px]">
               <div className="flex flex-col gap-6">
                 <Card>
                   <CardHeader>
@@ -452,13 +481,14 @@ export default function PublicTournamentPage() {
                 </Card>
               </div>
 
+              {tournament.competition_mode === "individual" ? (
               <Card className="h-fit">
                 <CardHeader>
-                  <CardTitle>Player Registration</CardTitle>
+                  <CardTitle>Pendaftaran Individual (Max {tournament.max_participants} Pemain)</CardTitle>
                   <CardDescription>
                     {tournament.registration_type === "paid"
-                      ? "Paid entry requires manual proof submission and Finance verification."
-                      : "Free entry confirms immediately while slots remain."}
+                      ? "Turnamen berbayar: selesaikan pembayaran via Midtrans atau bukti transfer di Portal Peserta."
+                      : "Turnamen gratis langsung terkonfirmasi otomatis selama kuota tersedia."}
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="flex flex-col gap-4">
@@ -531,19 +561,6 @@ export default function PublicTournamentPage() {
                             invites &amp; player export).
                           </FieldDescription>
                         </Field>
-
-                        {tournament.competition_mode === "team" ? (
-                          <Field>
-                            <FieldLabel htmlFor="team-name">Team name</FieldLabel>
-                            <Input
-                              id="team-name"
-                              required
-                              value={teamName}
-                              onChange={(e) => setTeamName(e.target.value)}
-                              placeholder="Team Spica"
-                            />
-                          </Field>
-                        ) : null}
                       </FieldGroup>
 
                       <Button type="submit" disabled={submitting} className="w-full">
@@ -566,6 +583,44 @@ export default function PublicTournamentPage() {
                   )}
                 </CardContent>
               </Card>
+              ) : (
+                <Card className="h-fit">
+                  <CardHeader>
+                    <CardTitle>Daftar Tim ({teams.length}/{tournament.max_teams ?? 6})</CardTitle>
+                    <CardDescription>
+                      Tim yang sudah mendaftar pada turnamen ini.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-2.5">
+                    {teams.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">
+                        Belum ada tim yang mendaftar. Jadilah Kapten tim pertama!
+                      </p>
+                    ) : (
+                      teams.map((tm, idx) => (
+                        <div
+                          key={tm.id}
+                          className="flex flex-col gap-1 rounded-lg border border-border/70 bg-background/50 px-3 py-2 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-foreground">
+                              #{idx + 1} {tm.name}
+                              {tm.tag ? ` [${tm.tag}]` : ""}
+                            </span>
+                            <Badge variant="outline" className="font-mono text-[10px]">
+                              {tm.member_count}/{tm.max_size}
+                            </Badge>
+                          </div>
+                          <span className="text-muted-foreground">
+                            Kapten: {tm.captain_name}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </CardContent>
+                </Card>
+              )}
+              </div>
             </div>
           </TabsContent>
 
@@ -576,84 +631,21 @@ export default function PublicTournamentPage() {
                   <EmptyMedia variant="icon">
                     <TrophyIcon aria-hidden="true" />
                   </EmptyMedia>
-                  <EmptyTitle>Bracket not generated yet</EmptyTitle>
+                  <EmptyTitle>Bracket belum digenerate</EmptyTitle>
                   <EmptyDescription>
-                    Matches and races will appear here once the organizer
-                    generates the competition stage.
+                    Bracket simetris dan jadwal pertandingan akan tampil otomatis setelah panitia
+                    menghasilkan bracket.
                   </EmptyDescription>
                 </EmptyHeader>
               </Empty>
             ) : (
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-                {rounds.map((round) => (
-                  <div key={round} className="flex flex-col gap-3">
-                    <h3 className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">
-                      Round {round}
-                    </h3>
-                    {(comp?.matches ?? [])
-                      .filter((m) => m.round_number === round)
-                      .map((m) => (
-                        <Card key={m.id}>
-                          <CardHeader>
-                            <CardTitle className="text-sm">{m.title}</CardTitle>
-                            <CardDescription className="flex flex-wrap items-center gap-2">
-                              <span>
-                                {m.races.length} race{m.races.length > 1 ? "s" : ""} ·{" "}
-                                {m.status}
-                              </span>
-                              {m.scheduled_at ? (
-                                <span className="inline-flex items-center gap-1 font-mono text-[11px] text-cyan-300">
-                                  <CalendarIcon className="size-3" aria-hidden="true" />
-                                  {new Date(m.scheduled_at).toLocaleString()}
-                                </span>
-                              ) : null}
-                            </CardDescription>
-                          </CardHeader>
-                          <CardContent className="flex flex-col gap-3 text-sm">
-                            <div className="flex flex-col gap-1.5">
-                              {m.participants.length === 0 ? (
-                                <span className="text-xs text-muted-foreground">
-                                  TBD
-                                </span>
-                              ) : (
-                                m.participants.map((mp) => (
-                                  <div
-                                    key={mp.participant_id}
-                                    className="flex items-center justify-between rounded-md border px-2.5 py-1.5"
-                                  >
-                                    <span className="font-medium">
-                                      {mp.display_name}
-                                    </span>
-                                    {m.winner_participant_id === mp.participant_id ? (
-                                      <Badge>Winner</Badge>
-                                    ) : null}
-                                  </div>
-                                ))
-                              )}
-                            </div>
-
-                            {m.races.length > 0 ? (
-                              <div className="flex flex-col gap-1 border-t pt-2 text-xs text-muted-foreground">
-                                {m.races.map((r) => (
-                                  <div
-                                    key={r.id}
-                                    className="flex items-center justify-between gap-2"
-                                  >
-                                    <span className="truncate">
-                                      R{r.race_number}: {r.track_name}{" "}
-                                      {r.distance_meters}m ({r.surface})
-                                    </span>
-                                    <Badge variant="outline">{r.status}</Badge>
-                                  </div>
-                                ))}
-                              </div>
-                            ) : null}
-                          </CardContent>
-                        </Card>
-                      ))}
-                  </div>
-                ))}
-              </div>
+              <SymmetricBracket
+                matches={comp?.matches ?? []}
+                tournamentSlug={tournament.slug}
+                competitionMode={tournament.competition_mode}
+                draftMode={tournament.draft_mode}
+                draftScope={tournament.draft_scope}
+              />
             )}
           </TabsContent>
 
@@ -768,14 +760,17 @@ export default function PublicTournamentPage() {
             </div>
           </TabsContent>
 
-          {tournament.draft_mode !== "none" ? (
+          {tournament.competition_mode === "team" && tournament.draft_mode !== "none" ? (
             <TabsContent value="draft" className="mt-4">
               <UmaDrafterBoard
                 tournamentId={tournament.id}
                 tournamentSlug={tournament.slug}
                 orgId={access?.organization_id}
                 draftMode={tournament.draft_mode}
+                draftScope={tournament.draft_scope}
                 draftSession={comp?.draft_session}
+                draftSessions={comp?.draft_sessions ?? []}
+                matches={comp?.matches ?? []}
                 draftPicks={comp?.draft_picks ?? []}
                 myParticipantId={
                   access?.my_participant_id ||
@@ -848,5 +843,13 @@ export default function PublicTournamentPage() {
         </div>
       )}
     </AppShell>
+  );
+}
+
+export default function PublicTournamentPage() {
+  return (
+    <Suspense fallback={<div className="min-h-dvh bg-background" />}>
+      <PublicTournamentPageContent />
+    </Suspense>
   );
 }

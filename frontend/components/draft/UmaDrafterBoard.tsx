@@ -7,8 +7,10 @@ import {
   BanIcon,
   CheckCircle2Icon,
   ClockIcon,
+  CloudSunIcon,
   ExternalLinkIcon,
   FastForwardIcon,
+  FlagIcon,
   PauseIcon,
   PlayIcon,
   RotateCcwIcon,
@@ -46,6 +48,7 @@ import { Spinner } from "@/components/ui/spinner";
 import {
   autoPickDraftTurn,
   completeDraftSession,
+  listUmaMusumeTracks,
   listUmapyoiCharacters,
   pauseDraftSession,
   recordDraftPick,
@@ -56,6 +59,8 @@ import {
   undoLastDraftPick,
   type DraftPick,
   type DraftSession,
+  type Match,
+  type TrackCatalogItem,
   type UmapyoiCharacter,
 } from "@/lib/api/competition";
 
@@ -64,7 +69,11 @@ export interface UmaDrafterBoardProps {
   tournamentSlug?: string;
   orgId?: string;
   draftMode: string;
+  draftScope?: "per_match" | "global" | string;
   draftSession?: DraftSession;
+  draftSessions?: DraftSession[];
+  matches?: Match[];
+  initialMatchId?: string;
   draftPicks: DraftPick[];
   /** Signed-in user's participant ID (for player_draft turns). */
   myParticipantId?: string;
@@ -81,6 +90,16 @@ const PHASE_STEPS = [
   { key: "snake_pick", label: "2. Snake Pick" },
   { key: "post_ban", label: "3. Post-Ban" },
   { key: "completed", label: "4. Locked" },
+];
+
+const TEAM_TRACK_PHASE_STEPS = [
+  { key: "track_ban", label: "1. Ban Track" },
+  { key: "track_pick", label: "2. Pick Track" },
+  { key: "condition_pick", label: "3. Kondisi Race" },
+  { key: "pre_ban", label: "4. Pre-Ban Uma" },
+  { key: "snake_pick", label: "5. Snake Pick" },
+  { key: "post_ban", label: "6. Post-Ban" },
+  { key: "completed", label: "Locked" },
 ];
 
 function formatClock(sec: number): string {
@@ -129,8 +148,12 @@ export function UmaDrafterBoard({
   tournamentSlug,
   orgId,
   draftMode,
-  draftSession,
-  draftPicks,
+  draftScope = "per_match",
+  draftSession: propDraftSession,
+  draftSessions = [],
+  matches = [],
+  initialMatchId = "",
+  draftPicks: allDraftPicks,
   myParticipantId,
   myUserId,
   isOrganizer = false,
@@ -138,18 +161,47 @@ export function UmaDrafterBoard({
 }: UmaDrafterBoardProps) {
   const { pushToast } = useToast();
   const [characters, setCharacters] = useState<UmapyoiCharacter[]>([]);
+  const [trackCatalog, setTrackCatalog] = useState<TrackCatalogItem[]>([]);
   const [catalogSource, setCatalogSource] = useState<string>("");
   const [catalogLoading, setCatalogLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const [trackSurfaceFilter, setTrackSurfaceFilter] = useState<"all" | "turf" | "dirt">("all");
   const [selectedChar, setSelectedChar] = useState<UmapyoiCharacter | null>(null);
+  const [condSeason, setCondSeason] = useState("spring");
+  const [condWeather, setCondWeather] = useState("sunny");
+  const [condGround, setCondGround] = useState("firm");
   const [notes, setNotes] = useState("");
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [confirmOp, setConfirmOp] = useState<"reset" | "complete" | "autopick" | null>(null);
 
+  // Per-Match vs Global session selector
+  const [selectedMatchId, setSelectedMatchId] = useState<string>(initialMatchId);
+  const availableSessions = useMemo(() => {
+    if (draftSessions.length > 0) return draftSessions;
+    return propDraftSession ? [propDraftSession] : [];
+  }, [draftSessions, propDraftSession]);
+
+  const draftSession = useMemo(() => {
+    if (selectedMatchId) {
+      const byMatch = availableSessions.find((s) => s.match_id === selectedMatchId);
+      if (byMatch) return byMatch;
+      // When user explicitly selected a match that doesn't have a draft session yet, show setup for that match!
+      return undefined;
+    }
+    return availableSessions.find((s) => !s.match_id) ?? availableSessions[0] ?? propDraftSession;
+  }, [availableSessions, propDraftSession, selectedMatchId]);
+
+  const draftPicks = useMemo(() => {
+    if (!draftSession) return [];
+    return allDraftPicks.filter((p) => p.draft_session_id === draftSession.id);
+  }, [allDraftPicks, draftSession]);
+
   // Organizer setup state
+  const [includeTrackDraft, setIncludeTrackDraft] = useState(true);
+  const [trackBansCount, setTrackBansCount] = useState("1");
   const [preBansCount, setPreBansCount] = useState("1");
   const [picksCount, setPicksCount] = useState("3");
-  const [postBansCount, setPostBansCount] = useState("1");
+  const [postBansCount, setPostBansCount] = useState("0");
   const [turnSecondsInput, setTurnSecondsInput] = useState("60");
 
   // Live countdown timer state
@@ -163,15 +215,15 @@ export function UmaDrafterBoard({
   useEffect(() => {
     let active = true;
     setCatalogLoading(true);
-    listUmapyoiCharacters("")
-      .then((res) => {
+    Promise.all([
+      listUmapyoiCharacters("").catch(() => ({ characters: [] as UmapyoiCharacter[], source: "" })),
+      listUmaMusumeTracks().catch(() => [] as TrackCatalogItem[]),
+    ])
+      .then(([umaRes, tracks]) => {
         if (!active) return;
-        setCharacters(res.characters);
-        setCatalogSource(res.source);
-      })
-      .catch(() => {
-        if (!active) return;
-        setCharacters([]);
+        setCharacters(umaRes.characters);
+        setCatalogSource(umaRes.source);
+        setTrackCatalog(tracks);
       })
       .finally(() => {
         if (active) setCatalogLoading(false);
@@ -267,44 +319,74 @@ export function UmaDrafterBoard({
     soundEnabled,
   ]);
 
-  const { preBannedNames, pickedNames, postBannedNames, pickedByParticipant } =
-    useMemo(() => {
-      const pre = new Set<string>();
-      const picked = new Set<string>();
-      const post = new Set<string>();
-      const byPart = new Map<
-        string,
-        { preBans: DraftPick[]; picks: DraftPick[]; postBansMade: DraftPick[] }
-      >();
+  const {
+    bannedTrackLabels,
+    pickedTrackLabel,
+    preBannedNames,
+    pickedNames,
+    postBannedNames,
+    pickedByParticipant,
+  } = useMemo(() => {
+    const tBanned = new Set<string>();
+    let tPicked = "";
+    const pre = new Set<string>();
+    const picked = new Set<string>();
+    const post = new Set<string>();
+    const byPart = new Map<
+      string,
+      { preBans: DraftPick[]; picks: DraftPick[]; postBansMade: DraftPick[] }
+    >();
 
-      for (const p of draftPicks) {
-        const key = (p.uma_name_en || p.picked_item).toLowerCase();
-        if (!byPart.has(p.participant_id)) {
-          byPart.set(p.participant_id, {
-            preBans: [],
-            picks: [],
-            postBansMade: [],
-          });
-        }
-        const bucket = byPart.get(p.participant_id)!;
-        if (p.action_type === "pre_ban") {
-          pre.add(key);
-          bucket.preBans.push(p);
-        } else if (p.action_type === "post_ban") {
-          post.add(key);
-          bucket.postBansMade.push(p);
-        } else {
-          picked.add(key);
-          bucket.picks.push(p);
-        }
+    for (const p of draftPicks) {
+      if (p.action_type === "track_ban") {
+        tBanned.add(p.picked_item.toLowerCase());
+        continue;
       }
-      return {
-        preBannedNames: pre,
-        pickedNames: picked,
-        postBannedNames: post,
-        pickedByParticipant: byPart,
-      };
-    }, [draftPicks]);
+      if (p.action_type === "track_pick") {
+        tPicked = p.picked_item;
+        continue;
+      }
+      if (p.action_type === "condition_pick") {
+        continue;
+      }
+      const key = (p.uma_name_en || p.picked_item).toLowerCase();
+      if (!byPart.has(p.participant_id)) {
+        byPart.set(p.participant_id, {
+          preBans: [],
+          picks: [],
+          postBansMade: [],
+        });
+      }
+      const bucket = byPart.get(p.participant_id)!;
+      if (p.action_type === "pre_ban") {
+        pre.add(key);
+        bucket.preBans.push(p);
+      } else if (p.action_type === "post_ban") {
+        post.add(key);
+        bucket.postBansMade.push(p);
+      } else {
+        picked.add(key);
+        bucket.picks.push(p);
+      }
+    }
+    return {
+      bannedTrackLabels: tBanned,
+      pickedTrackLabel: tPicked,
+      preBannedNames: pre,
+      pickedNames: picked,
+      postBannedNames: post,
+      pickedByParticipant: byPart,
+    };
+  }, [draftPicks]);
+
+  const effectiveTrackPool = useMemo(() => {
+    const base =
+      draftSession?.track_pool && draftSession.track_pool.length > 0
+        ? draftSession.track_pool
+        : trackCatalog;
+    if (trackSurfaceFilter === "all") return base;
+    return base.filter((t) => t.surface.toLowerCase() === trackSurfaceFilter);
+  }, [draftSession?.track_pool, trackCatalog, trackSurfaceFilter]);
 
   const filteredCharacters = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -350,6 +432,67 @@ export function UmaDrafterBoard({
     }
   }
 
+  async function handleSubmitTrackAction(track: TrackCatalogItem) {
+    if (!draftSession || !currentTurn) return;
+    await runDraftOp("track-action", async () => {
+      const actionType = (currentTurn.action_type || "track_pick") as
+        | "track_ban"
+        | "track_pick";
+      const payload = {
+        draft_session_id: draftSession.id,
+        match_id: draftSession.match_id,
+        participant_id: activeParticipantId || undefined,
+        action_type: actionType,
+        item_category: "track" as const,
+        picked_item: track.label,
+        metadata: {
+          track_id: track.id,
+          track_name: track.track_name,
+          distance_meters: track.distance_meters,
+          distance_type: track.distance_type,
+          surface: track.surface,
+          direction: track.direction,
+        },
+        notes,
+      };
+      if (isOrganizer && orgId) {
+        await recordDraftPick(orgId, tournamentId, payload);
+      } else {
+        await submitTournamentDraftAction(tournamentId, payload);
+      }
+      setNotes("");
+      return `${actionType === "track_ban" ? "Banned Track" : "Locked Track"}: ${track.label}`;
+    });
+  }
+
+  async function handleSubmitConditionAction() {
+    if (!draftSession || !currentTurn) return;
+    await runDraftOp("cond-action", async () => {
+      const label = `${condSeason.toUpperCase()} · ${condWeather.toUpperCase()} · ${condGround.toUpperCase()}`;
+      const payload = {
+        draft_session_id: draftSession.id,
+        match_id: draftSession.match_id,
+        participant_id: activeParticipantId || undefined,
+        action_type: "condition_pick" as const,
+        item_category: "condition" as const,
+        picked_item: label,
+        metadata: {
+          season: condSeason,
+          weather: condWeather,
+          ground_condition: condGround,
+        },
+        notes,
+      };
+      if (isOrganizer && orgId) {
+        await recordDraftPick(orgId, tournamentId, payload);
+      } else {
+        await submitTournamentDraftAction(tournamentId, payload);
+      }
+      setNotes("");
+      return `Kondisi race dikunci: ${label}`;
+    });
+  }
+
   async function handleSubmitAction(
     charToUse: UmapyoiCharacter | null,
     postBanPick?: DraftPick,
@@ -358,6 +501,8 @@ export function UmaDrafterBoard({
     await runDraftOp("action", async () => {
       const payload = postBanPick
         ? {
+            draft_session_id: draftSession.id,
+            match_id: draftSession.match_id,
             participant_id: activeParticipantId || undefined,
             target_participant_id: postBanPick.participant_id,
             action_type: "post_ban" as const,
@@ -371,6 +516,8 @@ export function UmaDrafterBoard({
             notes,
           }
         : {
+            draft_session_id: draftSession.id,
+            match_id: draftSession.match_id,
             participant_id: activeParticipantId || undefined,
             action_type: (currentTurn.action_type || "pick") as
               | "pre_ban"
@@ -435,8 +582,8 @@ export function UmaDrafterBoard({
                 ) : null}
               </div>
               <CardDescription>
-                Pre-Ban &rarr; Snake Pick &rarr; Post-Ban with synchronized turn
-                countdown timer and live WebSocket updates.
+                Team Draft Pipeline: Ban/Pick Track &amp; Kondisi Race &rarr; Pre-Ban Uma &rarr;
+                Snake Pick Uma (real-time WebSocket &amp; synchronized timer).
               </CardDescription>
             </div>
 
@@ -553,15 +700,81 @@ export function UmaDrafterBoard({
         </CardHeader>
 
         <CardContent className="flex flex-col gap-4">
+          {/* Per-Match / Global Draft Session Selector */}
+          {matches.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-background/50 p-2.5 text-xs">
+              <span className="font-semibold text-muted-foreground">Ruang Draft:</span>
+              <button
+                type="button"
+                onClick={() => setSelectedMatchId("")}
+                className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                  selectedMatchId === ""
+                    ? "bg-emerald-500/20 text-emerald-300"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                Global Turnamen (Semua Tim)
+              </button>
+              {matches
+                .filter((m) => m.participants.length >= 2)
+                .map((m) => {
+                  const hasSession = availableSessions.some((s) => s.match_id === m.id);
+                  const teamLabels = m.participants
+                    .map((p) => p.team_name || p.display_name)
+                    .join(" vs ");
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setSelectedMatchId(m.id)}
+                      className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                        selectedMatchId === m.id
+                          ? "bg-cyan-500/20 text-cyan-200"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {m.title}: {teamLabels}
+                      {hasSession ? " ●" : ""}
+                    </button>
+                  );
+                })}
+            </div>
+          ) : null}
+
           {!draftSession ? (
             isOrganizer && orgId ? (
               <div className="flex flex-col gap-4 rounded-xl border border-dashed p-4">
-                <div className="text-sm font-medium">
-                  Configure Official UmaDrafter Session
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-sm font-medium">
+                    Konfigurasi Team Draft{" "}
+                    {selectedMatchId ? "(Per-Match 2 Tim)" : "(Global Semua Tim)"}
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      checked={includeTrackDraft}
+                      onChange={(e) => setIncludeTrackDraft(e.target.checked)}
+                      className="size-4 accent-emerald-500"
+                    />
+                    Sertakan Fase Draft Track &amp; Kondisi Race
+                  </label>
                 </div>
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+                  {includeTrackDraft ? (
+                    <Field>
+                      <FieldLabel htmlFor="ud-tbans">Ban Track / Tim</FieldLabel>
+                      <Input
+                        id="ud-tbans"
+                        type="number"
+                        min={0}
+                        max={5}
+                        value={trackBansCount}
+                        onChange={(e) => setTrackBansCount(e.target.value)}
+                      />
+                    </Field>
+                  ) : null}
                   <Field>
-                    <FieldLabel htmlFor="ud-pre">Pre-Bans / Player</FieldLabel>
+                    <FieldLabel htmlFor="ud-pre">Pre-Ban Uma / Tim</FieldLabel>
                     <Input
                       id="ud-pre"
                       type="number"
@@ -572,7 +785,7 @@ export function UmaDrafterBoard({
                     />
                   </Field>
                   <Field>
-                    <FieldLabel htmlFor="ud-picks">Snake Picks / Player</FieldLabel>
+                    <FieldLabel htmlFor="ud-picks">Snake Pick Uma / Tim</FieldLabel>
                     <Input
                       id="ud-picks"
                       type="number"
@@ -583,7 +796,7 @@ export function UmaDrafterBoard({
                     />
                   </Field>
                   <Field>
-                    <FieldLabel htmlFor="ud-post">Post-Bans / Player</FieldLabel>
+                    <FieldLabel htmlFor="ud-post">Post-Ban Uma / Tim</FieldLabel>
                     <Input
                       id="ud-post"
                       type="number"
@@ -594,7 +807,7 @@ export function UmaDrafterBoard({
                     />
                   </Field>
                   <Field>
-                    <FieldLabel htmlFor="ud-sec">Timer / Turn (sec)</FieldLabel>
+                    <FieldLabel htmlFor="ud-sec">Timer / Giliran (dtk)</FieldLabel>
                     <Input
                       id="ud-sec"
                       type="number"
@@ -611,13 +824,19 @@ export function UmaDrafterBoard({
                     onClick={() =>
                       void runDraftOp("start", async () => {
                         await startDraftSession(orgId, tournamentId, {
+                          match_id: selectedMatchId || undefined,
+                          draft_scope: selectedMatchId
+                            ? "per_match"
+                            : (draftScope === "global" ? "global" : "global"),
                           format_style: "umadrafter",
+                          include_track_draft: includeTrackDraft,
+                          track_bans_per_team: includeTrackDraft ? Number(trackBansCount) || 0 : 0,
                           pre_bans_per_player: Number(preBansCount) || 0,
                           picks_per_player: Math.max(1, Number(picksCount) || 3),
                           post_bans_per_player: Number(postBansCount) || 0,
                           turn_seconds: Math.max(10, Number(turnSecondsInput) || 60),
                         });
-                        return "UmaDrafter session started with live countdown timer!";
+                        return "Team Draft (Track -> Kondisi -> Uma) dimulai!";
                       })
                     }
                   >
@@ -626,7 +845,7 @@ export function UmaDrafterBoard({
                     ) : (
                       <PlayIcon data-icon="inline-start" aria-hidden="true" />
                     )}
-                    Start UmaDrafter Session
+                    Mulai Sesi Draft Tim
                   </Button>
                 </div>
               </div>
@@ -636,10 +855,10 @@ export function UmaDrafterBoard({
                   <EmptyMedia variant="icon">
                     <SparklesIcon aria-hidden="true" />
                   </EmptyMedia>
-                  <EmptyTitle>Draft session has not started yet</EmptyTitle>
+                  <EmptyTitle>Sesi Draft belum dimulai</EmptyTitle>
                   <EmptyDescription>
-                    Wait for the tournament organizer to launch the UmaDrafter
-                    board. You will receive an in-app notification when it starts.
+                    Tunggu panitia memulai ruang Draft Tim. Anda akan menerima notifikasi begitu
+                    sesi dibuka.
                   </EmptyDescription>
                 </EmptyHeader>
               </Empty>
@@ -647,27 +866,81 @@ export function UmaDrafterBoard({
           ) : (
             <>
               {/* Phase Stepper */}
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                {PHASE_STEPS.map((step) => {
-                  const isCurrent =
-                    (draftSession.status === "completed" &&
-                      step.key === "completed") ||
-                    (draftSession.status !== "completed" &&
-                      draftSession.current_phase === step.key);
-                  return (
-                    <div
-                      key={step.key}
-                      className={`rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
-                        isCurrent
-                          ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
-                          : "border-border/70 bg-muted/30 text-muted-foreground"
-                      }`}
-                    >
-                      {step.label}
-                    </div>
-                  );
-                })}
+              <div
+                className={`grid gap-2 ${
+                  draftSession.include_track_draft
+                    ? "grid-cols-2 sm:grid-cols-4 lg:grid-cols-7"
+                    : "grid-cols-2 sm:grid-cols-4"
+                }`}
+              >
+                {(draftSession.include_track_draft ? TEAM_TRACK_PHASE_STEPS : PHASE_STEPS).map(
+                  (step) => {
+                    const isCurrent =
+                      (draftSession.status === "completed" && step.key === "completed") ||
+                      (draftSession.status !== "completed" &&
+                        draftSession.current_phase === step.key);
+                    return (
+                      <div
+                        key={step.key}
+                        className={`rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
+                          isCurrent
+                            ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                            : "border-border/70 bg-muted/30 text-muted-foreground"
+                        }`}
+                      >
+                        {step.label}
+                      </div>
+                    );
+                  },
+                )}
               </div>
+
+              {/* Pinned Track & Race Condition Summary Banner */}
+              {draftSession.include_track_draft ? (
+                <div className="flex flex-col gap-2 rounded-xl border border-cyan-500/30 bg-cyan-950/15 p-3.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-semibold text-cyan-200">
+                      <FlagIcon className="size-3.5" aria-hidden="true" />
+                      Track &amp; Kondisi Terpilih
+                    </span>
+                    {draftSession.selected_track ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge className="bg-emerald-500/20 text-emerald-200">
+                          {draftSession.selected_track.track_name}{" "}
+                          {draftSession.selected_track.distance_meters}m (
+                          {draftSession.selected_track.surface.toUpperCase()} ·{" "}
+                          {draftSession.selected_track.direction})
+                        </Badge>
+                        {draftSession.selected_track.season ? (
+                          <Badge variant="outline" className="capitalize">
+                            {draftSession.selected_track.season} ·{" "}
+                            {draftSession.selected_track.weather} ·{" "}
+                            {draftSession.selected_track.ground_condition}
+                          </Badge>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground">
+                        {pickedTrackLabel || "Menunggu fase Pick Track & Kondisi..."}
+                      </span>
+                    )}
+                  </div>
+                  {bannedTrackLabels.size > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-medium text-rose-300">Track Banned:</span>
+                      {Array.from(bannedTrackLabels).map((lbl) => (
+                        <Badge
+                          key={lbl}
+                          variant="outline"
+                          className="border-rose-500/30 bg-rose-500/10 text-[11px] line-through text-rose-200"
+                        >
+                          {lbl}
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
               {/* Active Turn Banner + Synchronized Turn Countdown Clock */}
               {draftSession.status === "completed" || currentTurn?.completed ? (
@@ -710,11 +983,17 @@ export function UmaDrafterBoard({
                       <div className="text-base font-semibold">
                         {activeParticipant.display_name}{" "}
                         <span className="font-normal text-muted-foreground">
-                          {currentTurn.action_type === "pre_ban"
-                            ? "is selecting a PRE-BAN"
-                            : currentTurn.action_type === "post_ban"
-                              ? "is selecting an opponent POST-BAN"
-                              : "is drafting an Umamusume PICK"}
+                          {currentTurn.action_type === "track_ban"
+                            ? "sedang melakukan BAN TRACK"
+                            : currentTurn.action_type === "track_pick"
+                              ? "sedang memilih TRACK UTAMA"
+                              : currentTurn.action_type === "condition_pick"
+                                ? "sedang menentukan KONDISI RACE (Musim / Cuaca / Lintasan)"
+                                : currentTurn.action_type === "pre_ban"
+                                  ? "sedang memilih PRE-BAN Uma"
+                                  : currentTurn.action_type === "post_ban"
+                                    ? "sedang memilih POST-BAN Uma lawan"
+                                    : "sedang memilih Uma Musume PICK"}
                         </span>
                       </div>
                     </div>
@@ -928,16 +1207,22 @@ export function UmaDrafterBoard({
         </div>
       ) : null}
 
-      {/* Interactive Umapyoi Character Grid / Post-Ban Selector */}
+      {/* Interactive Track Ban/Pick, Condition Picker, or Umapyoi Character Grid */}
       {canActNow && currentTurn ? (
         <Card>
           <CardHeader>
             <CardTitle className="text-base">
-              {currentTurn.action_type === "post_ban"
-                ? "Select Opponent Drafted Umamusume to Post-Ban"
-                : currentTurn.action_type === "pre_ban"
-                  ? "Select Umamusume to Pre-Ban (Umapyoi Catalog)"
-                  : "Draft an Umamusume (Umapyoi Catalog)"}
+              {currentTurn.action_type === "track_ban"
+                ? "Pilih Track Uma Musume untuk di-BAN"
+                : currentTurn.action_type === "track_pick"
+                  ? "Pilih Track Resmi Pertandingan"
+                  : currentTurn.action_type === "condition_pick"
+                    ? "Tentukan Kondisi Race (Musim · Cuaca · Lintasan)"
+                    : currentTurn.action_type === "post_ban"
+                      ? "Select Opponent Drafted Umamusume to Post-Ban"
+                      : currentTurn.action_type === "pre_ban"
+                        ? "Select Umamusume to Pre-Ban (Umapyoi Catalog)"
+                        : "Draft an Umamusume (Umapyoi Catalog)"}
             </CardTitle>
             <CardDescription>
               Acting for:{" "}
@@ -950,7 +1235,138 @@ export function UmaDrafterBoard({
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
-            {currentTurn.action_type === "post_ban" ? (
+            {currentTurn.action_type === "track_ban" || currentTurn.action_type === "track_pick" ? (
+              <div className="flex flex-col gap-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(["all", "turf", "dirt"] as const).map((sf) => (
+                    <Button
+                      key={sf}
+                      type="button"
+                      size="xs"
+                      variant={trackSurfaceFilter === sf ? "default" : "outline"}
+                      onClick={() => setTrackSurfaceFilter(sf)}
+                    >
+                      {sf === "all" ? "Semua Track" : sf.toUpperCase()}
+                    </Button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {effectiveTrackPool.map((tr) => {
+                    const isBanned = bannedTrackLabels.has(tr.label.toLowerCase());
+                    const isPicked = pickedTrackLabel.toLowerCase() === tr.label.toLowerCase();
+                    const disabled = busy !== null || isBanned || isPicked;
+                    return (
+                      <button
+                        key={tr.id}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => void handleSubmitTrackAction(tr)}
+                        className={`flex items-center justify-between gap-3 rounded-xl border p-3 text-left transition-all ${
+                          isBanned
+                            ? "border-rose-500/30 bg-rose-950/20 opacity-50"
+                            : isPicked
+                              ? "border-emerald-400 bg-emerald-500/15"
+                              : currentTurn.action_type === "track_ban"
+                                ? "border-border/80 bg-card hover:border-rose-400 hover:bg-rose-500/10"
+                                : "border-border/80 bg-card hover:border-emerald-400 hover:bg-emerald-500/10"
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className={`truncate text-sm font-semibold ${isBanned ? "line-through" : ""}`}>
+                            {tr.track_name} · {tr.distance_meters}m
+                          </div>
+                          <div className="text-xs capitalize text-muted-foreground">
+                            {tr.surface} · {tr.distance_type} · {tr.direction}
+                          </div>
+                        </div>
+                        {isBanned ? (
+                          <Badge variant="destructive">BANNED</Badge>
+                        ) : isPicked ? (
+                          <Badge>LOCKED</Badge>
+                        ) : (
+                          <Badge variant={currentTurn.action_type === "track_ban" ? "destructive" : "default"}>
+                            {currentTurn.action_type === "track_ban" ? "Ban" : "Pick"}
+                          </Badge>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : currentTurn.action_type === "condition_pick" ? (
+              <div className="flex flex-col gap-4">
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                  <div className="flex flex-col gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold uppercase text-muted-foreground">
+                      <SparklesIcon className="size-3.5" /> Musim (Season)
+                    </span>
+                    <div className="grid grid-cols-2 gap-2">
+                      {["spring", "summer", "autumn", "winter"].map((s) => (
+                        <Button
+                          key={s}
+                          type="button"
+                          size="sm"
+                          variant={condSeason === s ? "default" : "outline"}
+                          className="capitalize"
+                          onClick={() => setCondSeason(s)}
+                        >
+                          {s}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold uppercase text-muted-foreground">
+                      <CloudSunIcon className="size-3.5" /> Cuaca (Weather)
+                    </span>
+                    <div className="grid grid-cols-2 gap-2">
+                      {["sunny", "cloudy", "rainy", "snowy"].map((w) => (
+                        <Button
+                          key={w}
+                          type="button"
+                          size="sm"
+                          variant={condWeather === w ? "default" : "outline"}
+                          className="capitalize"
+                          onClick={() => setCondWeather(w)}
+                        >
+                          {w}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold uppercase text-muted-foreground">
+                      <FlagIcon className="size-3.5" /> Kondisi Lintasan
+                    </span>
+                    <div className="grid grid-cols-2 gap-2">
+                      {["firm", "good", "soft", "heavy"].map((g) => (
+                        <Button
+                          key={g}
+                          type="button"
+                          size="sm"
+                          variant={condGround === g ? "default" : "outline"}
+                          className="capitalize"
+                          onClick={() => setCondGround(g)}
+                        >
+                          {g}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+                <div>
+                  <Button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => void handleSubmitConditionAction()}
+                  >
+                    <CheckCircle2Icon data-icon="inline-start" aria-hidden="true" />
+                    Kunci Kondisi: {condSeason.toUpperCase()} · {condWeather.toUpperCase()} ·{" "}
+                    {condGround.toUpperCase()}
+                  </Button>
+                </div>
+              </div>
+            ) : currentTurn.action_type === "post_ban" ? (
               postBanCandidates.length === 0 ? (
                 <p className="text-sm text-muted-foreground">
                   No eligible opponent drafted characters available for post-ban.

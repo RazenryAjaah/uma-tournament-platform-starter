@@ -72,7 +72,78 @@ var (
 	ErrTargetUserNotFound     = errors.New("target user not found")
 	ErrTournamentRoleAssigned = errors.New("role is already active for this user on this tournament")
 	ErrTeamFull               = errors.New("selected team is already full or locked")
+	ErrTeamInviteInvalid      = errors.New("team invite code or invitation is invalid or expired")
+	ErrNotTeamCaptain         = errors.New("only the team captain can perform this action")
 )
+
+// RaceConditionPreset defines a complete Uma Musume race track & environment condition set.
+type RaceConditionPreset struct {
+	TrackName       string `json:"track_name"`
+	DistanceMeters  int    `json:"distance_meters"`
+	DistanceType    string `json:"distance_type,omitempty"`
+	Surface         string `json:"surface"`
+	Direction       string `json:"direction"`
+	GroundCondition string `json:"ground_condition"`
+	Weather         string `json:"weather"`
+	Season          string `json:"season"`
+	Notes           string `json:"notes,omitempty"`
+}
+
+// TournamentRaceConditions stores the organizer-defined race conditions for Individual tournaments
+// (one main default preset plus optional per-round overrides keyed by round number e.g. "1", "2").
+type TournamentRaceConditions struct {
+	Default *RaceConditionPreset           `json:"default,omitempty"`
+	Rounds  map[string]RaceConditionPreset `json:"rounds,omitempty"`
+}
+
+// TeamMemberInfo describes a member inside a tournament team roster.
+type TeamMemberInfo struct {
+	UserID             string    `json:"user_id"`
+	Username           string    `json:"username"`
+	DisplayName        string    `json:"display_name"`
+	UmaID              string    `json:"uma_id,omitempty"`
+	DiscordUsername    string    `json:"discord_username,omitempty"`
+	MemberRole         string    `json:"member_role"`
+	RegistrationStatus string    `json:"registration_status,omitempty"`
+	ParticipantStatus  string    `json:"participant_status,omitempty"`
+	JoinedAt           time.Time `json:"joined_at"`
+}
+
+// TeamDetail represents a captain-led tournament team and its roster.
+type TeamDetail struct {
+	ID                 string           `json:"id"`
+	TournamentID       string           `json:"tournament_id"`
+	Name               string           `json:"name"`
+	Tag                string           `json:"tag,omitempty"`
+	Status             string           `json:"status"`
+	CaptainUserID      string           `json:"captain_user_id"`
+	CaptainName        string           `json:"captain_name"`
+	InviteCode         string           `json:"invite_code,omitempty"`
+	MemberCount        int              `json:"member_count"`
+	MaxSize            int              `json:"max_size"`
+	RegistrationStatus string           `json:"registration_status,omitempty"`
+	PaymentStatus      string           `json:"payment_status,omitempty"`
+	Members            []TeamMemberInfo `json:"members"`
+	CreatedAt          time.Time        `json:"created_at"`
+}
+
+// TeamInvitation represents a direct invite from a team captain to a registered user.
+type TeamInvitation struct {
+	ID                 string     `json:"id"`
+	TeamID             string     `json:"team_id"`
+	TeamName           string     `json:"team_name"`
+	TournamentID       string     `json:"tournament_id"`
+	TournamentTitle    string     `json:"tournament_title,omitempty"`
+	TournamentSlug     string     `json:"tournament_slug,omitempty"`
+	InvitedByUserID    string     `json:"invited_by_user_id"`
+	InvitedByName      string     `json:"invited_by_name"`
+	InvitedUserID      string     `json:"invited_user_id"`
+	InvitedUsername    string     `json:"invited_username"`
+	InvitedDisplayName string     `json:"invited_display_name"`
+	Status             string     `json:"status"`
+	CreatedAt          time.Time  `json:"created_at"`
+	RespondedAt        *time.Time `json:"responded_at,omitempty"`
+}
 
 // ValidationError carries structured field validation errors.
 type ValidationError struct {
@@ -85,64 +156,70 @@ func (e *ValidationError) Error() string {
 
 // Tournament represents the full operational tournament record (org-scoped).
 type Tournament struct {
-	ID                     string           `json:"id"`
-	OrganizationID         string           `json:"organization_id"`
-	Slug                   string           `json:"slug"`
-	Title                  string           `json:"title"`
-	Description            string           `json:"description"`
-	GameCode               string           `json:"game_code"`
-	Status                 TournamentStatus `json:"status"`
-	CompetitionMode        string           `json:"competition_mode"`
-	DraftMode              string           `json:"draft_mode"`
-	FormatType             string           `json:"format_type"`
-	RegistrationType       string           `json:"registration_type"`
-	EntryFeeAmount         int64            `json:"entry_fee_amount"`
-	EntryFeeCurrency       string           `json:"entry_fee_currency"`
-	PaymentInstructions    string           `json:"payment_instructions"`
-	MaxParticipants        int              `json:"max_participants"`
-	TeamSize               int              `json:"team_size"`
-	ConfirmedCount         int              `json:"confirmed_count"`
-	StartsAt               *time.Time       `json:"starts_at,omitempty"`
-	RegistrationClosesAt   *time.Time       `json:"registration_closes_at,omitempty"`
-	CheckInStartsAt        *time.Time       `json:"check_in_starts_at,omitempty"`
-	CheckInEndsAt          *time.Time       `json:"check_in_ends_at,omitempty"`
-	DraftStartsAt          *time.Time       `json:"draft_starts_at,omitempty"`
-	PrizePool              string           `json:"prize_pool,omitempty"`
-	RulesSummary           string           `json:"rules_summary,omitempty"`
-	DiscordGuildID         string           `json:"discord_guild_id,omitempty"`
-	DiscordChannelID       string           `json:"discord_channel_id,omitempty"`
-	DiscordRoleID          string           `json:"discord_role_id,omitempty"`
-	DiscordAnnounceEnabled bool             `json:"discord_announce_enabled"`
-	CreatedBy              string           `json:"created_by"`
-	CreatedAt              time.Time        `json:"created_at"`
-	UpdatedAt              time.Time        `json:"updated_at"`
+	ID                     string                    `json:"id"`
+	OrganizationID         string                    `json:"organization_id"`
+	Slug                   string                    `json:"slug"`
+	Title                  string                    `json:"title"`
+	Description            string                    `json:"description"`
+	GameCode               string                    `json:"game_code"`
+	Status                 TournamentStatus          `json:"status"`
+	CompetitionMode        string                    `json:"competition_mode"`
+	DraftMode              string                    `json:"draft_mode"`
+	DraftScope             string                    `json:"draft_scope"`
+	FormatType             string                    `json:"format_type"`
+	RegistrationType       string                    `json:"registration_type"`
+	EntryFeeAmount         int64                     `json:"entry_fee_amount"`
+	EntryFeeCurrency       string                    `json:"entry_fee_currency"`
+	PaymentInstructions    string                    `json:"payment_instructions"`
+	MaxParticipants        int                       `json:"max_participants"`
+	MaxTeams               int                       `json:"max_teams"`
+	TeamSize               int                       `json:"team_size"`
+	RaceConditions         *TournamentRaceConditions `json:"race_conditions,omitempty"`
+	ConfirmedCount         int                       `json:"confirmed_count"`
+	StartsAt               *time.Time                `json:"starts_at,omitempty"`
+	RegistrationClosesAt   *time.Time                `json:"registration_closes_at,omitempty"`
+	CheckInStartsAt        *time.Time                `json:"check_in_starts_at,omitempty"`
+	CheckInEndsAt          *time.Time                `json:"check_in_ends_at,omitempty"`
+	DraftStartsAt          *time.Time                `json:"draft_starts_at,omitempty"`
+	PrizePool              string                    `json:"prize_pool,omitempty"`
+	RulesSummary           string                    `json:"rules_summary,omitempty"`
+	DiscordGuildID         string                    `json:"discord_guild_id,omitempty"`
+	DiscordChannelID       string                    `json:"discord_channel_id,omitempty"`
+	DiscordRoleID          string                    `json:"discord_role_id,omitempty"`
+	DiscordAnnounceEnabled bool                      `json:"discord_announce_enabled"`
+	CreatedBy              string                    `json:"created_by"`
+	CreatedAt              time.Time                 `json:"created_at"`
+	UpdatedAt              time.Time                 `json:"updated_at"`
 }
 
 // PublicTournament strictly exposes public-safe discovery data per DATA_ACCESS_POLICY.md.
 type PublicTournament struct {
-	ID                   string           `json:"id"`
-	OrganizationName     string           `json:"organization_name"`
-	Slug                 string           `json:"slug"`
-	Title                string           `json:"title"`
-	Description          string           `json:"description"`
-	GameCode             string           `json:"game_code"`
-	Status               TournamentStatus `json:"status"`
-	CompetitionMode      string           `json:"competition_mode"`
-	DraftMode            string           `json:"draft_mode"`
-	FormatType           string           `json:"format_type"`
-	RegistrationType     string           `json:"registration_type"`
-	EntryFeeAmount       int64            `json:"entry_fee_amount"`
-	EntryFeeCurrency     string           `json:"entry_fee_currency"`
-	MaxParticipants      int              `json:"max_participants"`
-	TeamSize             int              `json:"team_size"`
-	ConfirmedCount       int              `json:"confirmed_count"`
-	StartsAt             *time.Time       `json:"starts_at,omitempty"`
-	RegistrationClosesAt *time.Time       `json:"registration_closes_at,omitempty"`
-	CheckInStartsAt      *time.Time       `json:"check_in_starts_at,omitempty"`
-	CheckInEndsAt        *time.Time       `json:"check_in_ends_at,omitempty"`
-	DraftStartsAt        *time.Time       `json:"draft_starts_at,omitempty"`
-	PrizePool            string           `json:"prize_pool,omitempty"`
-	RulesSummary         string           `json:"rules_summary,omitempty"`
+	ID                   string                    `json:"id"`
+	OrganizationName     string                    `json:"organization_name"`
+	Slug                 string                    `json:"slug"`
+	Title                string                    `json:"title"`
+	Description          string                    `json:"description"`
+	GameCode             string                    `json:"game_code"`
+	Status               TournamentStatus          `json:"status"`
+	CompetitionMode      string                    `json:"competition_mode"`
+	DraftMode            string                    `json:"draft_mode"`
+	DraftScope           string                    `json:"draft_scope"`
+	FormatType           string                    `json:"format_type"`
+	RegistrationType     string                    `json:"registration_type"`
+	EntryFeeAmount       int64                     `json:"entry_fee_amount"`
+	EntryFeeCurrency     string                    `json:"entry_fee_currency"`
+	MaxParticipants      int                       `json:"max_participants"`
+	MaxTeams             int                       `json:"max_teams"`
+	TeamSize             int                       `json:"team_size"`
+	RaceConditions       *TournamentRaceConditions `json:"race_conditions,omitempty"`
+	ConfirmedCount       int                       `json:"confirmed_count"`
+	StartsAt             *time.Time                `json:"starts_at,omitempty"`
+	RegistrationClosesAt *time.Time                `json:"registration_closes_at,omitempty"`
+	CheckInStartsAt      *time.Time                `json:"check_in_starts_at,omitempty"`
+	CheckInEndsAt        *time.Time                `json:"check_in_ends_at,omitempty"`
+	DraftStartsAt        *time.Time                `json:"draft_starts_at,omitempty"`
+	PrizePool            string                    `json:"prize_pool,omitempty"`
+	RulesSummary         string                    `json:"rules_summary,omitempty"`
 }
 
 // TournamentAccess summarizes the signed-in actor's operational access to a tournament for public/draft views.
@@ -179,6 +256,7 @@ type Registration struct {
 	UmaID            string             `json:"uma_id,omitempty"`
 	DiscordID        string             `json:"discord_id,omitempty"`
 	DiscordUsername  string             `json:"discord_username,omitempty"`
+	TeamID           *string            `json:"team_id,omitempty"`
 	TeamName         string             `json:"team_name,omitempty"`
 	AdminNotes       string             `json:"admin_notes,omitempty"`
 	Status           RegistrationStatus `json:"status"`

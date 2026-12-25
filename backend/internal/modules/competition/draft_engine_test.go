@@ -1,6 +1,55 @@
 package competition
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
+
+func TestComputeTeamDraftTurnTrackToUmaPipeline(t *testing.T) {
+	order := []string{"teamA", "teamB"}
+	// 1 track ban each (2) + 1 track pick + 1 condition pick + 1 pre-ban each (2) + 3 snake picks each (6) + 0 post-ban = 12 turns
+	wantPhases := []string{
+		"track_ban", "track_ban",
+		"track_pick", "condition_pick",
+		"pre_ban", "pre_ban",
+		"snake_pick", "snake_pick", "snake_pick", "snake_pick", "snake_pick", "snake_pick",
+	}
+	wantActors := []string{
+		"teamA", "teamB",
+		"teamA", "teamB",
+		"teamA", "teamB",
+		"teamA", "teamB", "teamB", "teamA", "teamA", "teamB",
+	}
+
+	for i := range wantPhases {
+		turn := ComputeTeamDraftTurn(order, true, 1, 1, 3, 0, i)
+		if turn.Phase != wantPhases[i] {
+			t.Fatalf("step %d: expected phase %q, got %q", i, wantPhases[i], turn.Phase)
+		}
+		if turn.ActiveParticipantID != wantActors[i] {
+			t.Fatalf("step %d: expected actor %q, got %q", i, wantActors[i], turn.ActiveParticipantID)
+		}
+		if turn.TotalTurns != len(wantPhases) {
+			t.Fatalf("step %d: expected total turns %d, got %d", i, len(wantPhases), turn.TotalTurns)
+		}
+	}
+	done := ComputeTeamDraftTurn(order, true, 1, 1, 3, 0, len(wantPhases))
+	if !done.Completed || done.Phase != "completed" {
+		t.Fatalf("expected completed at step %d, got %+v", len(wantPhases), done)
+	}
+}
+
+func TestStandardSeedOrderBalancesLeftAndRightHalves(t *testing.T) {
+	got8 := StandardSeedOrder(8)
+	want8 := []int{1, 8, 4, 5, 2, 7, 3, 6}
+	if !reflect.DeepEqual(got8, want8) {
+		t.Fatalf("StandardSeedOrder(8) = %v, want %v", got8, want8)
+	}
+	got64 := StandardSeedOrder(64)
+	if len(got64) != 64 || got64[0] != 1 || got64[32] != 2 {
+		t.Fatalf("StandardSeedOrder(64) should place Seed 1 on left [0] and Seed 2 on right [32], got len=%d [0]=%d [32]=%d", len(got64), got64[0], got64[32])
+	}
+}
 
 func TestComputeUmaDrafterTurnSnakeOrder(t *testing.T) {
 	order := []string{"p1", "p2", "p3"}

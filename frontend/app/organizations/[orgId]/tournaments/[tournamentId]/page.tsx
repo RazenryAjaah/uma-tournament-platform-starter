@@ -33,6 +33,7 @@ import {
   UsersIcon,
 } from "lucide-react";
 
+import { SymmetricBracket } from "@/components/competition/SymmetricBracket";
 import { UmaDrafterBoard } from "@/components/draft/UmaDrafterBoard";
 import { AppShell } from "@/components/layout/AppShell";
 import { useAuth } from "@/components/providers/AuthProvider";
@@ -114,6 +115,7 @@ import {
 import {
   deleteOrgTournament,
   getExportPaymentsCSVUrl,
+  getExportPaymentsXLSXUrl,
   getOrgTournamentDetail,
   grantTournamentStaffRole,
   listTournamentPayments,
@@ -721,10 +723,12 @@ export default function TournamentOperationsPage() {
                   Staff ({staffRoles.length})
                 </TabsTrigger>
               ) : null}
-              {hasPerm("tournament.ops") && tournament.draft_mode !== "none" ? (
+              {hasPerm("tournament.ops") &&
+              tournament.competition_mode === "team" &&
+              tournament.draft_mode !== "none" ? (
                 <TabsTrigger value="draft">
                   <SparklesIcon aria-hidden="true" />
-                  UmaDrafter ({comp?.draft_picks.length ?? 0})
+                  Team Draft ({comp?.draft_picks.length ?? 0})
                 </TabsTrigger>
               ) : null}
               {hasPerm("tournament.ops") ||
@@ -1234,20 +1238,35 @@ export default function TournamentOperationsPage() {
                           Strictly scoped to Finance, Org Owner, and Platform Admin.
                         </CardDescription>
                       </div>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        render={
-                          <a
-                            href={getExportPaymentsCSVUrl(orgId, tournamentId)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          />
-                        }
-                      >
-                        <DownloadIcon data-icon="inline-start" aria-hidden="true" />
-                        Export Finance Report (CSV)
-                      </Button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          size="sm"
+                          render={
+                            <a
+                              href={getExportPaymentsXLSXUrl(orgId, tournamentId)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            />
+                          }
+                        >
+                          <DownloadIcon data-icon="inline-start" aria-hidden="true" />
+                          Export Excel (.xlsx)
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          render={
+                            <a
+                              href={getExportPaymentsCSVUrl(orgId, tournamentId)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            />
+                          }
+                        >
+                          <DownloadIcon data-icon="inline-start" aria-hidden="true" />
+                          Export CSV
+                        </Button>
+                      </div>
                     </div>
                   </CardHeader>
                   <CardContent>
@@ -1432,15 +1451,20 @@ export default function TournamentOperationsPage() {
               </TabsContent>
             ) : null}
 
-            {/* 4. UMADRAFTER BOARD (POWERED BY UMAPYOI) */}
-            {hasPerm("tournament.ops") && tournament.draft_mode !== "none" ? (
+            {/* 4. TEAM DRAFT BOARD (TRACK -> CONDITION -> UMA) */}
+            {hasPerm("tournament.ops") &&
+            tournament.competition_mode === "team" &&
+            tournament.draft_mode !== "none" ? (
               <TabsContent value="draft" className="mt-4">
                 <UmaDrafterBoard
                   tournamentId={tournamentId}
                   tournamentSlug={tournament.slug}
                   orgId={orgId}
                   draftMode={tournament.draft_mode}
+                  draftScope={tournament.draft_scope}
                   draftSession={comp?.draft_session}
+                  draftSessions={comp?.draft_sessions ?? []}
+                  matches={comp?.matches ?? []}
                   draftPicks={comp?.draft_picks ?? []}
                   isOrganizer={hasPerm("tournament.ops")}
                   onMutated={loadConsole}
@@ -1453,6 +1477,17 @@ export default function TournamentOperationsPage() {
             hasPerm("race.manage") ||
             hasPerm("race.submit_result") ? (
               <TabsContent value="competition" className="mt-4">
+                {(comp?.matches.length ?? 0) > 0 ? (
+                  <div className="mb-6">
+                    <SymmetricBracket
+                      matches={comp?.matches ?? []}
+                      tournamentSlug={tournament.slug}
+                      competitionMode={tournament.competition_mode}
+                      draftMode={tournament.draft_mode}
+                      draftScope={tournament.draft_scope}
+                    />
+                  </div>
+                ) : null}
                 <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1fr_400px]">
                   <div className="flex flex-col gap-4">
                     {(comp?.stages.length ?? 0) === 0 ? (

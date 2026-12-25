@@ -57,6 +57,7 @@ import {
   checkInParticipant,
   confirmTournamentRegistration,
   getExportPlayersCSVUrl,
+  getExportPlayersXLSXUrl,
   getImportPlayersTemplateUrl,
   rejectTournamentRegistration,
   updateParticipant,
@@ -222,6 +223,19 @@ export function PlayerRecordsManager({
                   </Button>
                 </>
               ) : null}
+              <Button
+                size="sm"
+                render={
+                  <a
+                    href={getExportPlayersXLSXUrl(orgId, tournament.id)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  />
+                }
+              >
+                <FileSpreadsheetIcon data-icon="inline-start" aria-hidden="true" />
+                Export Excel (.xlsx)
+              </Button>
               <Button
                 variant="outline"
                 size="sm"

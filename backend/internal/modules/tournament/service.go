@@ -40,13 +40,16 @@ type CreateInput struct {
 	Description          string
 	CompetitionMode      string
 	DraftMode            string
+	DraftScope           string
 	FormatType           string
 	RegistrationType     string
 	EntryFeeAmount       int64
 	EntryFeeCurrency     string
 	PaymentInstructions  string
 	MaxParticipants      int
+	MaxTeams             int
 	TeamSize             int
+	RaceConditions       *TournamentRaceConditions
 	StartsAt             *time.Time
 	RegistrationClosesAt *time.Time
 	CheckInStartsAt      *time.Time
@@ -56,6 +59,64 @@ type CreateInput struct {
 	RulesSummary         string
 	RequestID            string
 	IPAddress            *netip.Addr
+}
+
+func normalizeTournamentCapacityAndDraft(
+	compMode, draftMode, draftScope string,
+	maxPart, maxTeams, teamSize int,
+) (outDraftMode, outDraftScope string, outMaxPart, outMaxTeams, outTeamSize int, fields []httpserver.FieldError) {
+	outDraftMode = defaultIfEmpty(strings.ToLower(strings.TrimSpace(draftMode)), "none")
+	outDraftScope = defaultIfEmpty(strings.ToLower(strings.TrimSpace(draftScope)), "per_match")
+	if outDraftScope != "per_match" && outDraftScope != "global" {
+		fields = append(fields, httpserver.FieldError{Field: "draft_scope", Message: "must be per_match or global"})
+	}
+
+	if compMode == "individual" {
+		// Individual tournaments have NO draft pick — organizer sets Track & Conditions directly; max 64 players.
+		outDraftMode = "none"
+		outDraftScope = "global"
+		outTeamSize = 1
+		outMaxTeams = 6
+		outMaxPart = maxPart
+		if outMaxPart == 0 {
+			outMaxPart = 64
+		}
+		if outMaxPart < 2 || outMaxPart > 64 {
+			fields = append(fields, httpserver.FieldError{Field: "max_participants", Message: "individual tournaments support between 2 and 64 players"})
+		}
+		return
+	}
+
+	// Team tournaments: max 6 teams / 18 players (default 3 players/team, 6 teams).
+	outTeamSize = teamSize
+	if outTeamSize == 0 {
+		outTeamSize = 3
+	}
+	if outTeamSize < 2 || outTeamSize > 6 {
+		fields = append(fields, httpserver.FieldError{Field: "team_size", Message: "must be between 2 and 6 players per team"})
+	}
+	outMaxTeams = maxTeams
+	if outMaxTeams == 0 {
+		if maxPart > 0 && outTeamSize > 0 {
+			outMaxTeams = (maxPart + outTeamSize - 1) / outTeamSize
+		} else {
+			outMaxTeams = 6
+		}
+	}
+	if outMaxTeams < 2 || outMaxTeams > 6 {
+		fields = append(fields, httpserver.FieldError{Field: "max_teams", Message: "team tournaments support between 2 and 6 teams (max 18 players)"})
+	}
+	outMaxPart = maxPart
+	if outMaxPart == 0 {
+		outMaxPart = outMaxTeams * outTeamSize
+	}
+	if outMaxPart < 4 || outMaxPart > 18 {
+		fields = append(fields, httpserver.FieldError{Field: "max_participants", Message: "team tournaments support up to 18 players (max 6 teams)"})
+	}
+	if outDraftMode != "none" && outDraftMode != "organizer_draft" && outDraftMode != "player_draft" {
+		fields = append(fields, httpserver.FieldError{Field: "draft_mode", Message: "must be none, organizer_draft, or player_draft"})
+	}
+	return
 }
 
 func (s *Service) Create(ctx context.Context, actor identity.Principal, orgID string, input CreateInput) (Tournament, error) {
@@ -70,21 +131,10 @@ func (s *Service) Create(ctx context.Context, actor identity.Principal, orgID st
 	title := strings.TrimSpace(input.Title)
 	desc := strings.TrimSpace(input.Description)
 	compMode := defaultIfEmpty(strings.ToLower(strings.TrimSpace(input.CompetitionMode)), "individual")
-	draftMode := defaultIfEmpty(strings.ToLower(strings.TrimSpace(input.DraftMode)), "none")
 	formatType := defaultIfEmpty(strings.ToLower(strings.TrimSpace(input.FormatType)), "single_elimination")
 	regType := defaultIfEmpty(strings.ToLower(strings.TrimSpace(input.RegistrationType)), "free")
 	currency := defaultIfEmpty(strings.ToUpper(strings.TrimSpace(input.EntryFeeCurrency)), "IDR")
 	payInstr := strings.TrimSpace(input.PaymentInstructions)
-	maxPart := input.MaxParticipants
-	if maxPart == 0 {
-		maxPart = 32
-	}
-	teamSize := input.TeamSize
-	if compMode == "individual" {
-		teamSize = 1
-	} else if teamSize == 0 {
-		teamSize = 3
-	}
 
 	var fields []httpserver.FieldError
 	if !slugPattern.MatchString(slug) {
@@ -96,9 +146,10 @@ func (s *Service) Create(ctx context.Context, actor identity.Principal, orgID st
 	if compMode != "individual" && compMode != "team" {
 		fields = append(fields, httpserver.FieldError{Field: "competition_mode", Message: "must be individual or team"})
 	}
-	if draftMode != "none" && draftMode != "organizer_draft" && draftMode != "player_draft" {
-		fields = append(fields, httpserver.FieldError{Field: "draft_mode", Message: "must be none, organizer_draft, or player_draft"})
-	}
+	draftMode, draftScope, maxPart, maxTeams, teamSize, capFields := normalizeTournamentCapacityAndDraft(
+		compMode, input.DraftMode, input.DraftScope, input.MaxParticipants, input.MaxTeams, input.TeamSize,
+	)
+	fields = append(fields, capFields...)
 	if formatType != "single_elimination" && formatType != "double_elimination" && formatType != "round_robin" && formatType != "swiss" && formatType != "points_league" {
 		fields = append(fields, httpserver.FieldError{Field: "format_type", Message: "invalid competition format"})
 	}
@@ -111,12 +162,6 @@ func (s *Service) Create(ctx context.Context, actor identity.Principal, orgID st
 	if regType == "paid" && input.EntryFeeAmount <= 0 {
 		fields = append(fields, httpserver.FieldError{Field: "entry_fee_amount", Message: "must be greater than 0 for paid tournaments"})
 	}
-	if maxPart < 2 || maxPart > 2048 {
-		fields = append(fields, httpserver.FieldError{Field: "max_participants", Message: "must be between 2 and 2048"})
-	}
-	if compMode == "team" && (teamSize < 2 || teamSize > 20) {
-		fields = append(fields, httpserver.FieldError{Field: "team_size", Message: "must be between 2 and 20 for team tournaments"})
-	}
 	if len(fields) > 0 {
 		return Tournament{}, &ValidationError{Fields: fields}
 	}
@@ -128,13 +173,16 @@ func (s *Service) Create(ctx context.Context, actor identity.Principal, orgID st
 		Description:          desc,
 		CompetitionMode:      compMode,
 		DraftMode:            draftMode,
+		DraftScope:           draftScope,
 		FormatType:           formatType,
 		RegistrationType:     regType,
 		EntryFeeAmount:       input.EntryFeeAmount,
 		EntryFeeCurrency:     currency,
 		PaymentInstructions:  payInstr,
 		MaxParticipants:      maxPart,
+		MaxTeams:             maxTeams,
 		TeamSize:             teamSize,
+		RaceConditions:       input.RaceConditions,
 		StartsAt:             input.StartsAt,
 		RegistrationClosesAt: input.RegistrationClosesAt,
 		CheckInStartsAt:      input.CheckInStartsAt,
@@ -513,21 +561,12 @@ func (s *Service) Update(ctx context.Context, actor identity.Principal, orgID, t
 	input.Title = strings.TrimSpace(input.Title)
 	input.Description = strings.TrimSpace(input.Description)
 	input.CompetitionMode = defaultIfEmpty(strings.ToLower(strings.TrimSpace(input.CompetitionMode)), "individual")
-	input.DraftMode = defaultIfEmpty(strings.ToLower(strings.TrimSpace(input.DraftMode)), "none")
 	input.FormatType = defaultIfEmpty(strings.ToLower(strings.TrimSpace(input.FormatType)), "single_elimination")
 	input.RegistrationType = defaultIfEmpty(strings.ToLower(strings.TrimSpace(input.RegistrationType)), "free")
 	input.EntryFeeCurrency = defaultIfEmpty(strings.ToUpper(strings.TrimSpace(input.EntryFeeCurrency)), "IDR")
 	input.PaymentInstructions = strings.TrimSpace(input.PaymentInstructions)
 	input.PrizePool = strings.TrimSpace(input.PrizePool)
 	input.RulesSummary = strings.TrimSpace(input.RulesSummary)
-	if input.MaxParticipants == 0 {
-		input.MaxParticipants = 32
-	}
-	if input.CompetitionMode == "individual" {
-		input.TeamSize = 1
-	} else if input.TeamSize == 0 {
-		input.TeamSize = 3
-	}
 
 	var fields []httpserver.FieldError
 	if len(input.Title) < 3 || len(input.Title) > 160 {
@@ -536,9 +575,15 @@ func (s *Service) Update(ctx context.Context, actor identity.Principal, orgID, t
 	if input.CompetitionMode != "individual" && input.CompetitionMode != "team" {
 		fields = append(fields, httpserver.FieldError{Field: "competition_mode", Message: "must be individual or team"})
 	}
-	if input.DraftMode != "none" && input.DraftMode != "organizer_draft" && input.DraftMode != "player_draft" {
-		fields = append(fields, httpserver.FieldError{Field: "draft_mode", Message: "must be none, organizer_draft, or player_draft"})
-	}
+	draftMode, draftScope, maxPart, maxTeams, teamSize, capFields := normalizeTournamentCapacityAndDraft(
+		input.CompetitionMode, input.DraftMode, input.DraftScope, input.MaxParticipants, input.MaxTeams, input.TeamSize,
+	)
+	input.DraftMode = draftMode
+	input.DraftScope = draftScope
+	input.MaxParticipants = maxPart
+	input.MaxTeams = maxTeams
+	input.TeamSize = teamSize
+	fields = append(fields, capFields...)
 	if input.FormatType != "single_elimination" && input.FormatType != "double_elimination" && input.FormatType != "round_robin" && input.FormatType != "swiss" && input.FormatType != "points_league" {
 		fields = append(fields, httpserver.FieldError{Field: "format_type", Message: "invalid competition format"})
 	}
@@ -551,16 +596,182 @@ func (s *Service) Update(ctx context.Context, actor identity.Principal, orgID, t
 	if input.RegistrationType == "paid" && input.EntryFeeAmount <= 0 {
 		fields = append(fields, httpserver.FieldError{Field: "entry_fee_amount", Message: "must be greater than 0 for paid tournaments"})
 	}
-	if input.MaxParticipants < 2 || input.MaxParticipants > 2048 {
-		fields = append(fields, httpserver.FieldError{Field: "max_participants", Message: "must be between 2 and 2048"})
-	}
-	if input.CompetitionMode == "team" && (input.TeamSize < 2 || input.TeamSize > 20) {
-		fields = append(fields, httpserver.FieldError{Field: "team_size", Message: "must be between 2 and 20 for team tournaments"})
-	}
 	if len(fields) > 0 {
 		return Tournament{}, &ValidationError{Fields: fields}
 	}
 	return s.repo.updateTournament(ctx, orgID, tournamentID, actor.User.ID, input)
+}
+
+// CreateCaptainTeam creates a new team where the signed-in user is Captain (+ 1x team registration/payment).
+func (s *Service) CreateCaptainTeam(
+	ctx context.Context,
+	actor identity.Principal,
+	tournamentID, teamName, teamTag, entryDisplayName, umaID, requestID string,
+	ip *netip.Addr,
+) (TeamDetail, Registration, error) {
+	if !isUUID(tournamentID) {
+		return TeamDetail{}, Registration{}, ErrNotFound
+	}
+	teamName = strings.TrimSpace(teamName)
+	teamTag = strings.ToUpper(strings.TrimSpace(teamTag))
+	name := strings.TrimSpace(entryDisplayName)
+	if name == "" {
+		name = actor.User.DisplayName
+	}
+	uma := strings.TrimSpace(umaID)
+	if uma == "" {
+		uma = strings.TrimSpace(actor.User.UmaID)
+	}
+	var fields []httpserver.FieldError
+	if len(teamName) < 2 || len(teamName) > 80 {
+		fields = append(fields, httpserver.FieldError{Field: "team_name", Message: "team name must be 2-80 characters"})
+	}
+	if len(teamTag) > 10 {
+		fields = append(fields, httpserver.FieldError{Field: "team_tag", Message: "team tag must be at most 10 characters"})
+	}
+	if len(uma) > 32 {
+		fields = append(fields, httpserver.FieldError{Field: "uma_id", Message: "ID Uma must be at most 32 characters"})
+	}
+	if len(fields) > 0 {
+		return TeamDetail{}, Registration{}, &ValidationError{Fields: fields}
+	}
+	return s.repo.createCaptainTeam(ctx, tournamentID, actor.User.ID, teamName, teamTag, name, uma, requestID, ip)
+}
+
+// JoinTeamByInviteCode joins an existing team using the Captain's invite code.
+func (s *Service) JoinTeamByInviteCode(
+	ctx context.Context,
+	actor identity.Principal,
+	tournamentID, inviteCode, entryDisplayName, umaID, requestID string,
+	ip *netip.Addr,
+) (TeamDetail, Registration, error) {
+	if !isUUID(tournamentID) {
+		return TeamDetail{}, Registration{}, ErrNotFound
+	}
+	inviteCode = strings.TrimSpace(inviteCode)
+	if len(inviteCode) < 4 || len(inviteCode) > 24 {
+		return TeamDetail{}, Registration{}, &ValidationError{Fields: []httpserver.FieldError{{Field: "invite_code", Message: "valid invite code is required"}}}
+	}
+	name := strings.TrimSpace(entryDisplayName)
+	if name == "" {
+		name = actor.User.DisplayName
+	}
+	uma := strings.TrimSpace(umaID)
+	if uma == "" {
+		uma = strings.TrimSpace(actor.User.UmaID)
+	}
+	return s.repo.joinTeamByInviteCode(ctx, tournamentID, actor.User.ID, inviteCode, name, uma, requestID, ip)
+}
+
+// InviteUserToTeam lets a Team Captain invite a registered player directly by username/Discord/email.
+func (s *Service) InviteUserToTeam(
+	ctx context.Context,
+	actor identity.Principal,
+	tournamentID, teamID, identifier, requestID string,
+	ip *netip.Addr,
+) (TeamInvitation, error) {
+	if !isUUID(tournamentID) || !isUUID(teamID) {
+		return TeamInvitation{}, ErrNotFound
+	}
+	identifier = strings.TrimSpace(identifier)
+	if len(identifier) < 2 || len(identifier) > 120 {
+		return TeamInvitation{}, &ValidationError{Fields: []httpserver.FieldError{{Field: "identifier", Message: "enter teammate username, Discord username, or email"}}}
+	}
+	return s.repo.inviteUserToTeam(ctx, tournamentID, teamID, actor.User.ID, identifier, requestID, ip)
+}
+
+func (s *Service) ListMyTeamInvitations(ctx context.Context, actor identity.Principal) ([]TeamInvitation, error) {
+	return s.repo.listMyTeamInvitations(ctx, actor.User.ID)
+}
+
+func (s *Service) RespondTeamInvitation(
+	ctx context.Context,
+	actor identity.Principal,
+	invitationID, decision, entryDisplayName, umaID, requestID string,
+	ip *netip.Addr,
+) (*TeamDetail, *Registration, error) {
+	if !isUUID(invitationID) {
+		return nil, nil, ErrNotFound
+	}
+	decision = strings.ToLower(strings.TrimSpace(decision))
+	if decision != "accept" && decision != "decline" {
+		return nil, nil, &ValidationError{Fields: []httpserver.FieldError{{Field: "decision", Message: "must be accept or decline"}}}
+	}
+	name := strings.TrimSpace(entryDisplayName)
+	if name == "" {
+		name = actor.User.DisplayName
+	}
+	uma := strings.TrimSpace(umaID)
+	if uma == "" {
+		uma = strings.TrimSpace(actor.User.UmaID)
+	}
+	return s.repo.respondTeamInvitation(ctx, invitationID, actor.User.ID, decision, name, uma, requestID, ip)
+}
+
+func (s *Service) RemoveTeamMember(
+	ctx context.Context,
+	actor identity.Principal,
+	tournamentID, teamID, memberUserID, requestID string,
+	ip *netip.Addr,
+) error {
+	if !isUUID(tournamentID) || !isUUID(teamID) || !isUUID(memberUserID) {
+		return ErrNotFound
+	}
+	orgID, _, err := s.repo.resolveActorTournamentAccess(ctx, tournamentID, actor.User.ID)
+	isStaff := err == nil && actor.CanInTournament(orgID, tournamentID, identity.PermTournamentOps)
+	return s.repo.removeTeamMember(ctx, tournamentID, teamID, memberUserID, actor.User.ID, isStaff, requestID, ip)
+}
+
+func (s *Service) ListTournamentTeamDetails(ctx context.Context, viewer *identity.Principal, tournamentID string) ([]TeamDetail, error) {
+	if !isUUID(tournamentID) {
+		return nil, ErrNotFound
+	}
+	viewerID := ""
+	isStaff := false
+	if viewer != nil {
+		viewerID = viewer.User.ID
+		if orgID, _, err := s.repo.resolveActorTournamentAccess(ctx, tournamentID, viewerID); err == nil {
+			isStaff = viewer.CanInTournament(orgID, tournamentID, identity.PermTournamentOps) ||
+				viewer.CanInTournament(orgID, tournamentID, identity.PermFinanceVerify)
+		}
+	}
+	return s.repo.listTournamentTeamDetails(ctx, tournamentID, viewerID, isStaff)
+}
+
+func (s *Service) ExportPlayersXLSX(ctx context.Context, actor identity.Principal, orgID, tournamentID string) (string, []byte, error) {
+	t, err := s.GetByOrg(ctx, actor, orgID, tournamentID)
+	if err != nil {
+		return "", nil, err
+	}
+	slug, rows, err := s.ExportPlayers(ctx, actor, orgID, tournamentID)
+	if err != nil {
+		return "", nil, err
+	}
+	teams, err := s.repo.listTournamentTeamDetails(ctx, tournamentID, actor.User.ID, true)
+	if err != nil {
+		teams = nil
+	}
+	raw, err := BuildPlayersWorkbook(t, rows, teams)
+	if err != nil {
+		return "", nil, err
+	}
+	return slug, raw, nil
+}
+
+func (s *Service) ExportPaymentsXLSX(ctx context.Context, actor identity.Principal, orgID, tournamentID string) (string, []byte, error) {
+	t, err := s.GetByOrg(ctx, actor, orgID, tournamentID)
+	if err != nil {
+		return "", nil, err
+	}
+	payments, err := s.ListPayments(ctx, actor, orgID, tournamentID)
+	if err != nil {
+		return "", nil, err
+	}
+	raw, err := BuildPaymentsWorkbook(t, payments)
+	if err != nil {
+		return "", nil, err
+	}
+	return t.Slug, raw, nil
 }
 
 func (s *Service) DeleteTournament(ctx context.Context, actor identity.Principal, orgID, tournamentID string, force bool, reason, requestID string, ip *netip.Addr) error {

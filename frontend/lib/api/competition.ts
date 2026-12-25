@@ -13,16 +13,54 @@ export interface UmapyoiCharacter {
   category_label_en?: string;
 }
 
+export interface TrackCatalogItem {
+  id: string;
+  track_name: string;
+  distance_meters: number;
+  distance_type: "sprint" | "mile" | "medium" | "long" | string;
+  surface: "turf" | "dirt" | string;
+  direction: "right" | "left" | "straight" | string;
+  label: string;
+}
+
+export interface DraftedTrackCondition {
+  track_id?: string;
+  track_name: string;
+  distance_meters: number;
+  distance_type?: string;
+  surface: string;
+  direction: string;
+  ground_condition?: string;
+  weather?: string;
+  season?: string;
+}
+
 export interface DraftTurnEntry {
   participant_id: string;
   user_id?: string;
+  team_id?: string;
+  team_name?: string;
   display_name: string;
   uma_id?: string;
 }
 
 export interface DraftTurn {
-  phase: "pre_ban" | "snake_pick" | "post_ban" | "completed";
-  action_type: "pre_ban" | "pick" | "post_ban" | "";
+  phase:
+    | "track_ban"
+    | "track_pick"
+    | "condition_pick"
+    | "pre_ban"
+    | "snake_pick"
+    | "post_ban"
+    | "completed";
+  action_type:
+    | "track_ban"
+    | "track_pick"
+    | "condition_pick"
+    | "pre_ban"
+    | "pick"
+    | "post_ban"
+    | "";
   round_number: number;
   turn_index: number;
   total_turns: number;
@@ -33,10 +71,24 @@ export interface DraftTurn {
 export interface DraftSession {
   id: string;
   tournament_id: string;
+  match_id?: string;
+  draft_scope?: "global" | "per_match" | string;
   draft_mode: "organizer_draft" | "player_draft" | string;
   format_style: "umadrafter" | "standard" | string;
   status: string;
-  current_phase: "pre_ban" | "snake_pick" | "post_ban" | "completed" | string;
+  current_phase:
+    | "track_ban"
+    | "track_pick"
+    | "condition_pick"
+    | "pre_ban"
+    | "snake_pick"
+    | "post_ban"
+    | "completed"
+    | string;
+  include_track_draft?: boolean;
+  track_bans_per_team?: number;
+  track_pool?: TrackCatalogItem[];
+  selected_track?: DraftedTrackCondition;
   pre_bans_per_player: number;
   picks_per_player: number;
   post_bans_per_player: number;
@@ -57,8 +109,17 @@ export interface DraftPick {
   draft_session_id: string;
   pick_number: number;
   round_number: number;
-  action_type: "pre_ban" | "pick" | "post_ban" | string;
+  action_type:
+    | "track_ban"
+    | "track_pick"
+    | "condition_pick"
+    | "pre_ban"
+    | "pick"
+    | "post_ban"
+    | string;
+  item_category?: "track" | "condition" | "uma" | string;
   participant_id: string;
+  team_id?: string;
   participant_name: string;
   target_participant_id?: string;
   picked_item: string;
@@ -68,6 +129,7 @@ export interface DraftPick {
   uma_name_jp?: string;
   uma_thumb_img?: string;
   uma_color_main?: string;
+  metadata?: Record<string, unknown>;
   picked_by: string;
   notes?: string;
   created_at: string;
@@ -84,6 +146,8 @@ export interface Stage {
 export interface MatchParticipant {
   participant_id: string;
   display_name: string;
+  team_name?: string;
+  seed_number?: number;
   slot_number: number;
 }
 
@@ -95,6 +159,8 @@ export interface Race {
   track_name: string;
   distance_meters: number;
   surface: string;
+  direction?: string;
+  ground_condition?: string;
   weather: string;
   season: string;
   status: string;
@@ -169,6 +235,7 @@ export interface Standing {
 
 export interface CompetitionSnapshot {
   draft_session?: DraftSession;
+  draft_sessions?: DraftSession[];
   draft_picks: DraftPick[];
   stages: Stage[];
   matches: Match[];
@@ -205,11 +272,23 @@ export async function listUmapyoiCharacters(
   return res.data.data;
 }
 
+export async function listUmaMusumeTracks(): Promise<TrackCatalogItem[]> {
+  const res = await apiFetch<ApiSuccessEnvelope<TrackCatalogItem[]>>(
+    "/api/v1/public/umamusume/tracks",
+  );
+  return res.data.data;
+}
+
 export async function startDraftSession(
   orgId: string,
   tournamentId: string,
   input?: {
+    match_id?: string;
+    draft_scope?: "per_match" | "global";
     format_style?: "umadrafter" | "standard";
+    include_track_draft?: boolean;
+    track_bans_per_team?: number;
+    track_pool?: TrackCatalogItem[];
     pre_bans_per_player?: number;
     picks_per_player?: number;
     post_bans_per_player?: number;
@@ -304,9 +383,18 @@ export async function scheduleMatch(
 }
 
 export interface DraftActionPayload {
+  draft_session_id?: string;
+  match_id?: string;
   participant_id?: string;
   target_participant_id?: string;
-  action_type?: "pre_ban" | "pick" | "post_ban";
+  action_type?:
+    | "track_ban"
+    | "track_pick"
+    | "condition_pick"
+    | "pre_ban"
+    | "pick"
+    | "post_ban";
+  item_category?: "track" | "condition" | "uma";
   picked_item?: string;
   umapyoi_chara_id?: number;
   uma_game_id?: number;
@@ -314,6 +402,7 @@ export interface DraftActionPayload {
   uma_name_jp?: string;
   uma_thumb_img?: string;
   uma_color_main?: string;
+  metadata?: Record<string, unknown>;
   notes?: string;
 }
 
